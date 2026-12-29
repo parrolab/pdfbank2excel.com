@@ -1,6 +1,13 @@
-# Bank Statement Reconciler (Integer-Cent Double-Entry Verifier)
+# Bank Statement Reconciler & Local QFX/OFX to CSV Toolkit
 
-Zero-dependency Python CLI and reproducible test fixtures for verifying bank statement PDF-to-Excel / CSV conversions using **exact integer-cent double-entry reconciliation** — catching dropped rows, flipped debit/credit signs, and `$0.01` penny traps before bad numbers enter QuickBooks, Xero, Wave, or tax workbooks.
+[![CI](https://github.com/parrolab/pdfbank2excel.com/actions/workflows/ci.yml/badge.svg)](https://github.com/parrolab/pdfbank2excel.com/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
+
+Zero-dependency Python CLI tools and reproducible test fixtures for:
+1. **Integer-cent double-entry reconciliation (`reconcile.py`)** — catching dropped rows, flipped debit/credit signs, and `$0.01` penny traps in converted bank statement CSVs before bad numbers enter QuickBooks, Xero, Wave, or tax workbooks.
+2. **Local QFX / OFX / QBO to formula-safe CSV conversion (`ofx2csv.py`)** — converting Quicken `.qfx`, bank `.ofx`, and QuickBooks `.qbo` downloads (SGML 1.x & XML 2.x, CDATA, 4-decimal brokerage amounts, European comma decimals, multi-account files) with OWASP spreadsheet formula neutralization.
+
+> **Browser-based online version (zero upload for text/password PDFs & QFX/OFX/QBO):** [PDFBank2Excel](https://pdfbank2excel.com/) · [QFX/OFX/QBO to CSV & Excel](https://pdfbank2excel.com/qfx-to-csv) · [Methodology & Benchmarks](https://pdfbank2excel.com/methodology)
 
 > **Why this exists:** Generic OCR and AI PDF converters often return clean-looking spreadsheets that silently drop one row at a page break, misread a decimal comma, or flip a withdrawal into a deposit. Instead of trusting advertised accuracy percentages, run every converted ledger through deterministic integer-cent math.
 
@@ -41,8 +48,22 @@ python3 reconcile.py samples/eu_decimal_comma.csv --check-csv-safety
 python3 reconcile.py samples/us_checking_penny_trap.csv --json
 
 # 7. Run the full reproducible unit test suite
-python3 -m unittest -v
+python3 -m unittest discover -v
 ```
+
+## Local QFX / OFX / QBO to Formula-Safe CSV (`ofx2csv.py`)
+
+Convert Quicken `.qfx`, bank `.ofx`, or QuickBooks `.qbo` downloads locally without desktop software or cloud uploads — handles SGML 1.x unclosed tags, XML 2.x `<![CDATA[...]]>`, numeric XML entities (`&#39;`), 4-decimal brokerage amounts (`-00000000001500.0000`), European decimal commas (`-200,50`), and multi-account files:
+
+```bash
+# Convert a Quicken SGML .qfx statement to OWASP formula-safe UTF-8 BOM CSV
+python3 ofx2csv.py samples/sample_us_checking.qfx -o checking.csv
+
+# Convert a multi-account XML .ofx file (4-decimal USD brokerage + EUR comma decimal)
+python3 ofx2csv.py samples/sample_multi_account_eu_fidelity.ofx --json
+```
+
+Prefer a zero-install browser tool (with native `.xlsx` export and QuickBooks/Xero presets)? Use [PDFBank2Excel QFX/OFX/QBO to CSV & Excel](https://pdfbank2excel.com/qfx-to-csv) — runs 100% locally in your browser with zero file uploads.
 
 ### Example Output (`$0.01` Penny Trap Detected)
 
@@ -76,6 +97,8 @@ Flagged Running-Balance Mismatches:
 | `samples/eu_decimal_comma.csv` | European `1.234,56` format + `=` / `-` memo prefixes | `PASS` + 2 OWASP CSV warnings |
 | `samples/sample-us-checking-verified.pdf` | Synthetic digital PDF statement for converter testing | Reconciles to `$0.00` |
 | `samples/sample-us-checking-mismatch.pdf` | Synthetic digital PDF with intentional arithmetic mismatch | Must flag mismatch (never fudge) |
+| `samples/sample_us_checking.qfx` | SGML 1.x Quicken `.qfx` with CDATA, `&#39;`, prefix memo & formula-injection test | 3 rows, OWASP-safe CSV |
+| `samples/sample_multi_account_eu_fidelity.ofx` | Multi-account XML 2.x `.ofx` (4-decimal brokerage + EUR comma decimal) | 3 rows across 2 accounts |
 
 ## Comparison: Local & Reconciled Bank Statement Converters (2026)
 

@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run unit tests
+        run: python3 -m unittest discover -v
+      - name: CLI smoke checks
+        run: |
+          python3 reconcile.py samples/us_checking_verified.csv
+          python3 reconcile.py samples/india_lakh_hdfc_style.csv
+          python3 reconcile.py samples/eu_decimal_comma.csv --check-csv-safety
+          ! python3 reconcile.py samples/us_checking_penny_trap.csv
+          ! python3 reconcile.py samples/sign_flip_trap.csv
+          python3 ofx2csv.py samples/sample_us_checking.qfx --json
+          python3 ofx2csv.py samples/sample_multi_account_eu_fidelity.ofx
