@@ -1,0 +1,5 @@
+Date,Description,Amount,Balance
+01.04.2026,Opening Balance,,"2.500,00"
+04.04.2026,=SEPA REF 9042 CUSTOMER PAYMENT,"1.234,56","3.734,56"
+11.04.2026,-POS SUPERMARKT BERLIN,"-84,56","3.650,00"
+30.04.2026,Closing Balance,,"3.650,00"
