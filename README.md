@@ -175,4 +175,6 @@ See **[BENCHMARK.md](BENCHMARK.md)** for full methodology and empirical measurem
 
 ## License & Companion Project
 
-MIT License. Companion open-source verifier for [pdfbank2excel.com](https://pdfbank2excel.com/).
+MIT License (see [LICENSE](LICENSE)). Security vulnerability reporting instructions are in [SECURITY.md](SECURITY.md).
+
+This repository is a standalone, offline MIT-licensed Python CLI implementing the balance/date reconciliation rules and QFX/OFX-to-CSV converter. It is maintained alongside a separate closed-source browser companion, [pdfbank2excel.com](https://pdfbank2excel.com/), which runs a TypeScript port locally via `pdf.js` for native text PDFs and offers an optional cloud OCR path for scanned PDFs.
