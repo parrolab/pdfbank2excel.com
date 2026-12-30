@@ -120,7 +120,8 @@ class TestAdversarialFuzzing1000(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             for case_id in range(1000):
-                style = styles[case_id % len(styles)]
+                # Decouple regional style from mutation mode so every style crosses every mode
+                style = styles[(case_id // 10) % len(styles)]
                 n_rows = rng.randint(5, 16)
                 p = td_path / f"case_{case_id}.csv"
                 mode = case_id % 10
@@ -279,6 +280,8 @@ class TestReDoSAndDoSImmunity(unittest.TestCase):
             "<OFX>" + "<![CDATA[" * 4000,
             "<OFX>" + "<!--" * 4000,
             "<OFX>" + "<?" * 4000,
+            "<OFX><TAG" + " " * 20000 + ">",
+            "<OFX>" + "<" * 64000 + ">",
         ]
 
         for idx, payload in enumerate(payloads):

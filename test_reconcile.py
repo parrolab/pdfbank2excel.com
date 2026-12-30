@@ -46,12 +46,28 @@ class TestIntegerCentParsing(unittest.TestCase):
         self.assertEqual(parse_amount_to_cents("123.45(-)"), -12345)
 
     def test_trailing_zero_and_numeric_edge_cases(self) -> None:
+        from decimal import localcontext
+
         self.assertEqual(parse_amount_to_cents("-00000000001500.0000"), -150000)
+        self.assertEqual(parse_amount_to_cents("1,234"), 123400)
+        self.assertEqual(parse_amount_to_cents("1,0000"), 100)
         self.assertEqual(parse_amount_to_cents(Decimal("123.45")), 12345)
         self.assertEqual(parse_amount_to_cents(10), 1000)
         self.assertEqual(parse_amount_to_cents(-0.0), 0)
         self.assertIsNone(parse_amount_to_cents(None))
         self.assertIsNone(parse_amount_to_cents("N/A"))
+        # Decimal precision must never depend on Decimal context prec
+        with localcontext() as ctx:
+            ctx.prec = 4
+            self.assertEqual(parse_amount_to_cents(Decimal("123.45")), 12345)
+        self.assertEqual(
+            parse_amount_to_cents(Decimal("123456789012345678901234567.89")),
+            12345678901234567890123456789,
+        )
+        with self.assertRaises(ValueError):
+            parse_amount_to_cents(Decimal("1.00000000000000000000000000001"))
+        with self.assertRaises(ValueError):
+            parse_amount_to_cents("1,2345")
         with self.assertRaises(ValueError):
             parse_amount_to_cents("12.345")
         with self.assertRaises(ValueError):
@@ -310,6 +326,141 @@ class TestReconciliationFixtures(unittest.TestCase):
             self.assertEqual(r_y2k.status, "PASS")
             self.assertEqual(r_y2k.date_anomalies, [])
 
+            # 7. P0: Partial running-balance chain must accumulate balance-less rows (no silent false PASS or false MISMATCH)
+            p_gap_bad = td_path / "gap_bad.csv"
+            p_gap_bad.write_text(
+                "Date,Description,Amount,Balance\n"
+                "2026-01-01,Opening Balance,,100\n"
+                "2026-01-02,A,-10,\n"
+                "2026-01-03,B,-20,80\n"
+                "2026-01-04,C,10,\n"
+                "2026-01-05,Closing Balance,,80\n",
+                encoding="utf-8",
+            )
+            r_gap_bad = reconcile_csv(p_gap_bad)
+            self.assertEqual(r_gap_bad.status, "MISMATCH")
+            self.assertEqual(len(r_gap_bad.running_balance_mismatches), 1)
+            self.assertEqual(r_gap_bad.running_balance_mismatches[0].expected_balance_cents, 7000)
+
+            p_gap_ok = td_path / "gap_ok.csv"
+            p_gap_ok.write_text(
+                "Date,Description,Amount,Balance\n"
+                "2026-01-01,Opening Balance,,100\n"
+                "2026-01-02,A,-10,\n"
+                "2026-01-03,B,-20,70\n"
+                "2026-01-05,Closing Balance,,70\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(reconcile_csv(p_gap_ok).status, "PASS")
+
+            # 8. Invalid/sub-cent OFX <ACCTBAL> / <LEDGERBAL> and empty <STMTTRN> must fail (never silent PASS)
+            for snippet in (
+                "<OFX><STMTRS><BANKTRANLIST><STMTTRN><DTPOSTED>20260101<TRNAMT>0<FITID>1<ACCTBAL>99.9999</STMTTRN></BANKTRANLIST><LEDGERBAL><BALAMT>100</LEDGERBAL></STMTRS></OFX>",
+                "<OFX><STMTRS><BANKTRANLIST><STMTTRN><DTPOSTED>20260101<TRNAMT>0<FITID>1<ACCTBAL>bad</STMTTRN></BANKTRANLIST><LEDGERBAL><BALAMT>100</LEDGERBAL></STMTRS></OFX>",
+                "<OFX><STMTRS><BANKTRANLIST><STMTTRN><DTPOSTED>20260101<TRNAMT>0<FITID>1<ACCTBAL>100</STMTTRN></BANKTRANLIST><LEDGERBAL><BALAMT>99.9999</LEDGERBAL></STMTRS></OFX>",
+                "<OFX><STMTRS><BANKTRANLIST><STMTTRN><TRNAMT></TRNAMT></STMTTRN></BANKTRANLIST><LEDGERBAL><BALAMT>100</LEDGERBAL></STMTRS></OFX>",
+            ):
+                rep_inv = reconcile_ofx_document(parse_ofx_text(snippet), opening="100")
+                self.assertEqual(rep_inv.status, "MISMATCH", f"Unexpected PASS on: {snippet}")
+
+            # 9. Duplicate CSV headers must be rejected (never silently overwrite first Amount)
+            p_dup_hdr = td_path / "dup_hdr.csv"
+            p_dup_hdr.write_text(
+                "Date,Description,Amount,Amount,Balance\n"
+                "2026-01-01,Opening Balance,,,100\n"
+                "2026-01-02,A,-99,0,100\n"
+                "2026-01-03,Closing Balance,,,100\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                reconcile_csv(p_dup_hdr)
+
+            # 10. Opening/Closing label row carrying a transaction amount or conflicting balance must MISMATCH
+            p_open_amt = td_path / "open_amt.csv"
+            p_open_amt.write_text(
+                "Date,Description,Amount,Balance\n"
+                "2026-01-01,Opening Balance,,100\n"
+                "2026-01-02,Opening Balance,-99,1\n"
+                "2026-01-03,Closing Balance,,100\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(reconcile_csv(p_open_amt).status, "MISMATCH")
+
+            # 11. Intra-account mixed transaction currency (<CURRENCY><CURSYM>EUR) must not sum USD + EUR to PASS
+            intra_mixed = (
+                "<OFX><STMTRS><CURDEF>USD<BANKTRANLIST>"
+                "<STMTTRN><DTPOSTED>20260101<TRNAMT>1<FITID>1</STMTTRN>"
+                "<STMTTRN><DTPOSTED>20260101<TRNAMT>1<FITID>2<CURRENCY><CURSYM>EUR<CURRATE>2</CURRENCY></STMTTRN>"
+                "</BANKTRANLIST><LEDGERBAL><BALAMT>2</LEDGERBAL></STMTRS></OFX>"
+            )
+            self.assertEqual(
+                reconcile_ofx_document(parse_ofx_text(intra_mixed), opening="0").status,
+                "UNVERIFIABLE",
+            )
+
+            # 12. Multi-account same-currency OFX checks per-account chains independently (no cross-account false MISMATCH)
+            multi_same = (
+                "<OFX><BANKMSGSRSV1>"
+                "<STMTRS><CURDEF>USD<BANKACCTFROM><ACCTID>A</BANKACCTFROM>"
+                "<BANKTRANLIST><STMTTRN><DTPOSTED>20260110<TRNAMT>10<FITID>1<ACCTBAL>110</STMTTRN></BANKTRANLIST>"
+                "<LEDGERBAL><BALAMT>110</LEDGERBAL></STMTRS>"
+                "<STMTRS><CURDEF>USD<BANKACCTFROM><ACCTID>B</BANKACCTFROM>"
+                "<BANKTRANLIST><STMTTRN><DTPOSTED>20260105<TRNAMT>20<FITID>2<ACCTBAL>220</STMTTRN></BANKTRANLIST>"
+                "<LEDGERBAL><BALAMT>220</LEDGERBAL></STMTRS>"
+                "</BANKMSGSRSV1></OFX>"
+            )
+            r_multi_same = reconcile_ofx_document(parse_ofx_text(multi_same), opening="300")
+            self.assertEqual(r_multi_same.status, "PASS")
+            self.assertEqual(r_multi_same.date_anomalies, [])
+
+            # 13. Trailing scrambled same-date block without explicit Closing Balance row must still resolve cleanly
+            p_tail_block = td_path / "tail_block.csv"
+            p_tail_block.write_text(
+                "Date,Description,Amount,Balance\n"
+                "2026-01-01,Opening Balance,,100\n"
+                "2026-01-02,A,5,105\n"
+                "2026-01-03,B,-10,115\n"
+                "2026-01-03,C,20,125\n",
+                encoding="utf-8",
+            )
+            r_tail = reconcile_csv(p_tail_block)
+            self.assertEqual(r_tail.status, "PASS")
+            self.assertEqual(r_tail.closing_cents, 11500)
+            self.assertEqual(len(r_tail.same_date_reorders), 1)
+
+            # 14. OFX --fail-on-formula must inspect FITID and other text fields, not only Description
+            fitid_formula_ofx = (
+                "<OFX><STMTRS><BANKTRANLIST>"
+                "<STMTTRN><DTPOSTED>20260101<TRNAMT>0<NAME>NORMAL<FITID>=1+1</STMTTRN>"
+                "</BANKTRANLIST><LEDGERBAL><BALAMT>100</LEDGERBAL></STMTRS></OFX>"
+            )
+            r_fitid_f = reconcile_ofx_document(
+                parse_ofx_text(fitid_formula_ofx), opening="100", check_csv_safety=True
+            )
+            self.assertTrue(any(w.column == "FITID" for w in r_fitid_f.csv_formula_warnings))
+
+            # 15. Invalid ISO timestamp dates and invalid yearless numeric dates must be caught
+            for bad_dt in ("02/30", "2026-02-30T00:00:00"):
+                p_dt = td_path / f"bad_dt_{bad_dt.replace('/', '_').replace(':', '_')}.csv"
+                p_dt.write_text(
+                    f"Date,Description,Amount,Balance\n{bad_dt},A,0,100\n",
+                    encoding="utf-8",
+                )
+                r_dt = reconcile_csv(p_dt, opening="100")
+                self.assertEqual(r_dt.status, "MISMATCH", f"Missed invalid date: {bad_dt}")
+                self.assertTrue(any(a.kind == "invalid_date" for a in r_dt.date_anomalies))
+
+            # 16. Semicolon-delimited European CSV & CP1252 encoding work cleanly
+            p_semi = td_path / "eu_semi.csv"
+            p_semi.write_bytes(
+                "Date;Description;Amount;Balance\n"
+                "01.01.2026;Opening Balance;;1.000,00\n"
+                "02.01.2026;Café €;-5,50;994,50\n".encode("cp1252")
+            )
+            r_semi = reconcile_csv(p_semi)
+            self.assertEqual(r_semi.status, "PASS")
+            self.assertEqual(r_semi.closing_cents, 99450)
+
 
 class TestCliExitCodesAndJson(unittest.TestCase):
     def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
@@ -340,6 +491,20 @@ class TestCliExitCodesAndJson(unittest.TestCase):
 
         rc_fail, _, _ = self._run_cli([str(SAMPLES / "eu_decimal_comma.csv"), "--fail-on-formula"])
         self.assertEqual(rc_fail, 1)
+
+    def test_short_row_and_oversized_csv_no_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p_short = Path(td) / "short.csv"
+            p_short.write_text("Date,Amount,Description\n2026-01-01,1\n", encoding="utf-8")
+            rc, out, _ = self._run_cli([str(p_short), "--json", "--opening", "0", "--closing", "1"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["status"], "PASS")
+
+            p_huge = Path(td) / "huge.csv"
+            p_huge.write_text("Date,Description,Amount\n2026-01-01," + "A" * 140000 + ",1\n", encoding="utf-8")
+            rc_h, out_h, _ = self._run_cli([str(p_huge), "--json"])
+            self.assertEqual(rc_h, 2)
+            self.assertEqual(json.loads(out_h)["status"], "INPUT_ERROR")
 
 
 if __name__ == "__main__":

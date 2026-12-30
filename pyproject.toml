@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "bank-statement-reconciler"
 version = "0.2.0"
-description = "Zero-dependency Python CLI for integer-cent bank statement double-entry reconciliation and local QFX/OFX/QBO to OWASP-safe CSV conversion."
+description = "Zero-dependency Python CLI for integer-cent bank statement balance reconciliation and local QFX/OFX/QBO to OWASP-safe CSV conversion."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
@@ -16,7 +16,7 @@ keywords = [
     "accounting",
     "bank-statement",
     "reconciliation",
-    "double-entry",
+    "balance-reconciliation",
     "ofx",
     "qfx",
     "qbo",

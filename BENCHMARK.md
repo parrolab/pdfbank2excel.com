@@ -1,6 +1,6 @@
 # Reconciliation Methodology & Empirical Benchmarks
 
-This document records the empirical rationale behind deterministic integer-cent double-entry verification and summarizes measured results from our internal multi-bank validation corpora (no private user statements or PII are published in this repository).
+This document records the empirical rationale behind deterministic integer-cent balance reconciliation and summarizes measured results from our internal multi-bank validation corpora (no private user statements or PII are published in this repository).
 
 ---
 
@@ -63,15 +63,15 @@ Raising local digital straight-through `PASS` from `46.8%` (`59/126`) to `90.5%`
 
 ---
 
-## 4. Multi-Page Scanned PDF Benchmark (VLM + Double-Entry Audit)
+## 4. Multi-Page Scanned PDF Benchmark (VLM + Balance Verification)
 
-For non-digital scanned statements (where no PDF text layer exists), combining vision extraction with deterministic double-entry verification and targeted row-level audit yields:
+For non-digital scanned statements (where no PDF text layer exists), combining vision extraction with deterministic integer-cent balance verification and targeted row-level audit yields:
 
-| Scanned Corpus (`344` multi-page PDFs, `1,123` pages) | Effective Zero-Touch `PASS` | Row-Level Running-Balance Accuracy | Crashes |
-| :--- | :---: | :---: | :---: |
-| **DotsOCR + Tushar multi-bank scanned set** | **`279 / 335` (`83.3%`)** | **`97.13%`** (`10,748 / 11,066` transitions) | `0` |
+| Scanned Corpus (`344` multi-page PDFs, `1,123` pages) | Overall `PASS` (`n = 344`) | Verifiable `PASS` (`n = 335`) | Row-Level Running-Balance Accuracy | Crashes |
+| :--- | :---: | :---: | :---: | :---: |
+| **DotsOCR + Tushar multi-bank scanned set** | **`279 / 344` (`81.1%`)** | **`279 / 335` (`83.3%`)** | **`97.13%`** (`10,748 / 11,066` transitions) | `0` |
 
-Among the remaining `56` flagged `MISMATCH` statements, **`46.4%` (`26` files)** had only `1–2` flagged rows—pinpointed by exact line number for rapid human verification—while several others were confirmed via visual inspection to contain tampered or miscalculated figures in the original source PDF itself.
+Status breakdown across all `344` scanned PDFs: **`279` `PASS`**, **`56` `MISMATCH`**, **`5` `NO_ROWS`**, and **`4` `UNVERIFIABLE`** (`279 + 56 + 5 + 4 = 344`; the `335` verifiable subset excludes the `5` `NO_ROWS` and `4` `UNVERIFIABLE` files). Among the `56` flagged `MISMATCH` statements, **`46.4%` (`26` files)** had only `1–2` flagged rows—pinpointed by exact line number for rapid human verification—while several others were confirmed via visual inspection to contain tampered or miscalculated figures in the original source PDF itself.
 
 ---
 
@@ -83,4 +83,4 @@ cd pdfbank2excel.com
 python3 -m unittest discover -v
 ```
 
-This runs all unit tests, the `1,000`-case seeded adversarial fuzzer (`seed=20261230`), the `17`-payload ReDoS torture suite (including `20,000`-char inputs and `4,000×` unclosed CDATA/comment/PI sequences), and the Hamiltonian combinatorial DoS test using only Python 3.9+ standard library modules.
+This runs all unit tests, the `1,000`-case seeded adversarial fuzzer (`seed=20261230`), the `19`-payload ReDoS torture suite (including `20,000`-char padded tag attributes, `64,000×` repeated `<`, and `4,000×` unclosed CDATA/comment/PI sequences), and the bounded same-date permutation DoS test using only Python 3.9+ standard library modules.

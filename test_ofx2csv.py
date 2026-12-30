@@ -38,10 +38,21 @@ class TestOfxParsingPrimitives(unittest.TestCase):
         self.assertEqual(parse_ofx_amount("-200,00"), (Decimal("-200"), -20000))
         self.assertEqual(parse_ofx_amount("1.234,56"), (Decimal("1234.56"), 123456))
         self.assertEqual(parse_ofx_amount("1,234.56"), (Decimal("1234.56"), 123456))
+        # US thousands without decimals vs 4-decimal comma values
+        self.assertEqual(parse_ofx_amount("1,234"), (Decimal("1234.00"), 123400))
+        self.assertEqual(parse_ofx_amount("1,0000"), (Decimal("1.00"), 100))
+        self.assertEqual(parse_ofx_amount("1,2345"), (Decimal("1.2345"), None))
         # Sub-cent precision preserved as Decimal with cents=None (never silently truncated)
         dec, cents = parse_ofx_amount("+00000000000115.8331")
         self.assertEqual(dec, Decimal("115.8331"))
         self.assertIsNone(cents)
+        # Arbitrary precision independent of Decimal context (28+ digits)
+        dec_tiny, cents_tiny = parse_ofx_amount("1.00000000000000000000000000001")
+        self.assertEqual(dec_tiny, Decimal("1.00000000000000000000000000001"))
+        self.assertIsNone(cents_tiny)
+        dec_huge, cents_huge = parse_ofx_amount("123456789012345678901234567.89")
+        self.assertEqual(dec_huge, Decimal("123456789012345678901234567.89"))
+        self.assertEqual(cents_huge, 12345678901234567890123456789)
 
     def test_encoding_detection_cp1252_and_utf8(self) -> None:
         # CP1252 byte 0x80 = Euro sign, 0xE9 = é
@@ -70,6 +81,8 @@ class TestOwaspFormulaInjection(unittest.TestCase):
             "   =HYPERLINK(\"http://evil.test\")",
             "\u00a0+1+1",
             "\u200b=1+1",
+            "\u200b =1+1",
+            " \u200b\u00a0+1+1",
             "Safe prefix\n=CMD|' /C calc'!A0",
             "Safe prefix\r\n  +SUM(A1:A2)",
         ]
@@ -236,6 +249,54 @@ CHARSET:1252
                     ]
                 )
             self.assertEqual(rc_bad, 1)
+            # Formatted currency output (never raw cents like 500000)
+            self.assertIn("Opening: 5,000.01", buf_out.getvalue())
+            self.assertIn("Diff: -0.01", buf_out.getvalue())
+
+            # Unparseable --opening must fail BEFORE emitting CSV and return exit code 2
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                rc_err = main(
+                    [
+                        str(SAMPLES / "us_checking_ofx_v1.qfx"),
+                        "--reconcile",
+                        "--opening",
+                        "not_a_number",
+                    ]
+                )
+            self.assertEqual(rc_err, 2)
+            self.assertEqual(buf_out.getvalue(), "")
+            self.assertIn("Error:", buf_err.getvalue())
+
+            # Refusing to clobber input file when -o points to input_file
+            src_copy = Path(td) / "same.qfx"
+            orig_bytes = (SAMPLES / "us_checking_ofx_v1.qfx").read_bytes()
+            src_copy.write_bytes(orig_bytes)
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                rc_clobber = main([str(src_copy), "-o", str(src_copy)])
+            self.assertEqual(rc_clobber, 2)
+            self.assertEqual(src_copy.read_bytes(), orig_bytes)
+
+            # Terminal control sequences (e.g. OSC 52) in untrusted OFX fields must be escaped in stderr
+            evil_ofx = Path(td) / "osc52.ofx"
+            evil_ofx.write_bytes(
+                b"<OFX><STMTRS><BANKACCTFROM><ACCTID>\x1b]52;c;SE4=\x07</ACCTID></BANKACCTFROM>"
+                b"<BANKTRANLIST><STMTTRN><DTPOSTED>20260101<TRNAMT>1.00<NAME>A</STMTTRN></BANKTRANLIST>"
+                b"</STMTRS></OFX>"
+            )
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                rc_osc = main([str(evil_ofx), "-o", str(out_csv)])
+            self.assertEqual(rc_osc, 0)
+            self.assertNotIn("\x1b", buf_err.getvalue())
+            self.assertNotIn("\x07", buf_err.getvalue())
+            self.assertIn("\\x1b", buf_err.getvalue())
+
+            # Multi-account sample with empty <CURDEF> on EUR account must infer EUR (not USD)
+            doc_multi = parse_ofx_file(SAMPLES / "sample_multi_account_eu_fidelity.ofx")
+            self.assertEqual(doc_multi.accounts[0].currency, "USD")
+            self.assertEqual(doc_multi.accounts[1].currency, "EUR")
 
 
 if __name__ == "__main__":
