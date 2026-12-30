@@ -1,6 +1,9 @@
 import csv
 import io
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -29,19 +32,25 @@ class TestOfxParsingPrimitives(unittest.TestCase):
         self.assertEqual(parse_ofx_date("20251229120000[-5:EST]"), ("2025-12-29", True))
         self.assertEqual(parse_ofx_date("20260103"), ("2026-01-03", True))
         self.assertEqual(parse_ofx_date("20240229000000.000[0:GMT]"), ("2024-02-29", True))
-        # Non-leap Feb 29 must be rejected
+        # Non-leap Feb 29 and out-of-range timestamps must be rejected
         self.assertEqual(parse_ofx_date("20250229120000[-5:EST]"), ("20250229120000[-5:EST]", False))
         self.assertEqual(parse_ofx_date("20251301"), ("20251301", False))
+        self.assertEqual(parse_ofx_date("20260101999999"), ("20260101999999", False))
 
     def test_amount_parsing_exact_decimal(self) -> None:
         self.assertEqual(parse_ofx_amount("-00000000001500.0000"), (Decimal("-1500"), -150000))
         self.assertEqual(parse_ofx_amount("-200,00"), (Decimal("-200"), -20000))
         self.assertEqual(parse_ofx_amount("1.234,56"), (Decimal("1234.56"), 123456))
         self.assertEqual(parse_ofx_amount("1,234.56"), (Decimal("1234.56"), 123456))
-        # US thousands without decimals vs 4-decimal comma values
-        self.assertEqual(parse_ofx_amount("1,234"), (Decimal("1234.00"), 123400))
+        # Ambiguous single-comma 3-digit tails are rejected under strict mode (no silent 1000x drift)
+        self.assertEqual(parse_ofx_amount("1,234"), (None, None))
+        self.assertEqual(parse_ofx_amount("1,230"), (None, None))
+        self.assertEqual(parse_ofx_amount("1,234", comma_mode="thousands"), (Decimal("1234.00"), 123400))
+        self.assertEqual(parse_ofx_amount("1,230", comma_mode="decimal"), (Decimal("1.23"), 123))
+        self.assertEqual(parse_ofx_amount("1,234", comma_mode="decimal"), (Decimal("1.234"), None))
         self.assertEqual(parse_ofx_amount("1,0000"), (Decimal("1.00"), 100))
         self.assertEqual(parse_ofx_amount("1,2345"), (Decimal("1.2345"), None))
+        self.assertEqual(parse_ofx_amount("1 2 3.00"), (None, None))
         # Sub-cent precision preserved as Decimal with cents=None (never silently truncated)
         dec, cents = parse_ofx_amount("+00000000000115.8331")
         self.assertEqual(dec, Decimal("115.8331"))
@@ -297,6 +306,112 @@ CHARSET:1252
             doc_multi = parse_ofx_file(SAMPLES / "sample_multi_account_eu_fidelity.ofx")
             self.assertEqual(doc_multi.accounts[0].currency, "USD")
             self.assertEqual(doc_multi.accounts[1].currency, "EUR")
+
+            # QuickBooks & Xero presets refuse to flatten multi-account/multi-currency OFX without --account
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                rc_qb_multi = main([str(SAMPLES / "sample_multi_account_eu_fidelity.ofx"), "--preset", "quickbooks"])
+            self.assertEqual(rc_qb_multi, 2)
+            self.assertEqual(buf_out.getvalue(), "")
+            self.assertIn("--account", buf_err.getvalue())
+
+            # With --account, QuickBooks preset exports only that single account cleanly
+            out_acct = Path(td) / "cash_only.csv"
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                rc_qb_one = main(
+                    [
+                        str(SAMPLES / "sample_multi_account_eu_fidelity.ofx"),
+                        "--preset",
+                        "quickbooks",
+                        "--account",
+                        "CASH-001",
+                        "-o",
+                        str(out_acct),
+                    ]
+                )
+            self.assertEqual(rc_qb_one, 0)
+            self.assertIn("-1500.00", out_acct.read_text(encoding="utf-8"))
+            self.assertNotIn("-200.50", out_acct.read_text(encoding="utf-8"))
+
+            # Hard-link and case-only alias clobber protection
+            hard_alias = Path(td) / "same_hard.qfx"
+            os.link(src_copy, hard_alias)
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                rc_hard = main([str(src_copy), "-o", str(hard_alias)])
+            self.assertEqual(rc_hard, 2)
+            self.assertEqual(src_copy.read_bytes(), orig_bytes)
+
+            upper_alias = Path(td) / "SAME.QFX"
+            if upper_alias.exists():  # case-insensitive filesystems (e.g. macOS APFS)
+                buf_out, buf_err = io.StringIO(), io.StringIO()
+                with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                    rc_case = main([str(src_copy), "-o", str(upper_alias)])
+                self.assertEqual(rc_case, 2)
+                self.assertEqual(src_copy.read_bytes(), orig_bytes)
+
+    def test_second_pass_parser_and_pipe_regressions(self) -> None:
+        # 1. XML comment containing <OFX> must NOT invent transactions
+        comment_xml = (
+            '<?xml version="1.0"?>'
+            "<!-- <OFX><STMTRS><STMTTRN><DTPOSTED>20260101<TRNAMT>999</STMTTRN></STMTRS></OFX> -->"
+            "<OFX/>"
+        )
+        self.assertEqual(parse_ofx_text(comment_xml).transactions, [])
+
+        # 2. Unicode case-expanding chars (ß -> SS) before <OFX> must not shift root offset
+        doc_eszett = parse_ofx_text(
+            "X-Note: ßßßßßß\n<OFX><STMTTRN><DTPOSTED>20260101<TRNAMT>1.00<FITID>1</STMTTRN></OFX>"
+        )
+        self.assertEqual(len(doc_eszett.transactions), 1)
+
+        # 3. <ORIGCURRENCY> is informational per OFX spec (TRNAMT is already in CURDEF)
+        doc_orig = parse_ofx_text(
+            "<OFX><CCSTMTRS><CURDEF>USD<BANKTRANLIST>"
+            "<STMTTRN><DTPOSTED>20260101<TRNAMT>-50.00<FITID>1<NAME>PARIS HOTEL"
+            "<ORIGCURRENCY><CURRATE>1.08<CURSYM>EUR</ORIGCURRENCY></STMTTRN>"
+            "</BANKTRANLIST><LEDGERBAL><BALAMT>-50.00</LEDGERBAL></CCSTMTRS></OFX>"
+        )
+        self.assertEqual(doc_orig.transactions[0].currency, "USD")
+        self.assertEqual(doc_orig.transactions[0].orig_currency, "EUR")
+        self.assertFalse(doc_orig.accounts[0].mixed_currency_transactions)
+
+        # 4. Unclosed <BANKACCTTO> recovers at transaction boundary and flags integrity error
+        doc_unclosed = parse_ofx_text(
+            "<OFX><STMTRS><CURDEF>USD<BANKTRANLIST>"
+            "<STMTTRN><DTPOSTED>20260101<TRNAMT>-10.00<FITID>1<BANKACCTTO><ACCTID>999</STMTTRN>"
+            "<STMTTRN><DTPOSTED>20260102<TRNAMT>-20.00<FITID>2</STMTTRN>"
+            "</BANKTRANLIST><LEDGERBAL><BALAMT>70.00</LEDGERBAL></STMTRS></OFX>"
+        )
+        self.assertEqual(len(doc_unclosed.transactions), 2)
+        self.assertEqual(doc_unclosed.accounts[0].ledger_balance_cents, 7000)
+        self.assertTrue(doc_unclosed.accounts[0].invalid_balance_errors)
+
+        # 5. Closed downstream pipe must not emit Python BrokenPipeError traceback
+        p_gen = subprocess.Popen(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                'print("<OFX><STMTTRN><DTPOSTED>20260101<TRNAMT>1<NAME>" + "A" * 100000 + "</STMTTRN></OFX>")',
+            ],
+            stdout=subprocess.PIPE,
+        )
+        p_cli = subprocess.Popen(
+            [sys.executable, "-B", str(Path(__file__).parent / "ofx2csv.py"), "/dev/stdin"],
+            stdin=p_gen.stdout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert p_gen.stdout is not None and p_cli.stdout is not None
+        p_gen.stdout.close()
+        _ = p_cli.stdout.read(1)
+        p_cli.stdout.close()
+        _, err_bytes = p_cli.communicate(timeout=10)
+        p_gen.wait(timeout=10)
+        self.assertNotIn(b"Traceback", err_bytes)
+        self.assertNotIn(b"BrokenPipeError", err_bytes)
 
 
 if __name__ == "__main__":

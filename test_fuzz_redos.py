@@ -154,8 +154,10 @@ class TestAdversarialFuzzing1000(unittest.TestCase):
                         rep = reconcile_csv(p)
                         if rep.status == "PASS":
                             silent_false_pass += 1
-                        else:
+                        elif rep.status == "MISMATCH":
                             traps_caught += 1
+                        else:
+                            self.fail(f"Trap case {case_id} (mode={mode}) returned unexpected {rep.status}: {rep}")
 
                     elif mode == 4:
                         # 1-cent closing balance fudge
@@ -166,8 +168,10 @@ class TestAdversarialFuzzing1000(unittest.TestCase):
                         rep = reconcile_csv(p)
                         if rep.status == "PASS":
                             silent_false_pass += 1
-                        else:
+                        elif rep.status == "MISMATCH":
                             traps_caught += 1
+                        else:
+                            self.fail(f"Trap case {case_id} (mode={mode}) returned unexpected {rep.status}: {rep}")
 
                     elif mode == 5:
                         # Dropped random non-zero row
@@ -179,8 +183,10 @@ class TestAdversarialFuzzing1000(unittest.TestCase):
                         rep = reconcile_csv(p)
                         if rep.status == "PASS":
                             silent_false_pass += 1
-                        else:
+                        elif rep.status == "MISMATCH":
                             traps_caught += 1
+                        else:
+                            self.fail(f"Trap case {case_id} (mode={mode}) returned unexpected {rep.status}: {rep}")
 
                     elif mode == 6:
                         # Sign flip on random row
@@ -193,8 +199,10 @@ class TestAdversarialFuzzing1000(unittest.TestCase):
                         rep = reconcile_csv(p)
                         if rep.status == "PASS":
                             silent_false_pass += 1
-                        else:
+                        elif rep.status == "MISMATCH":
                             traps_caught += 1
+                        else:
+                            self.fail(f"Trap case {case_id} (mode={mode}) returned unexpected {rep.status}: {rep}")
 
                     elif mode == 7:
                         # Summary row pollution injected
@@ -206,8 +214,10 @@ class TestAdversarialFuzzing1000(unittest.TestCase):
                         rep = reconcile_csv(p)
                         if rep.status == "PASS":
                             silent_false_pass += 1
-                        else:
+                        elif rep.status == "MISMATCH":
                             traps_caught += 1
+                        else:
+                            self.fail(f"Trap case {case_id} (mode={mode}) returned unexpected {rep.status}: {rep}")
 
                     elif mode == 8:
                         # Cross-year rollback or invalid Feb 29 date trap
@@ -223,8 +233,10 @@ class TestAdversarialFuzzing1000(unittest.TestCase):
                         rep = reconcile_csv(p)
                         if rep.status == "PASS":
                             silent_false_pass += 1
-                        else:
+                        elif rep.status == "MISMATCH":
                             traps_caught += 1
+                        else:
+                            self.fail(f"Trap case {case_id} (mode={mode}) returned unexpected {rep.status}: {rep}")
 
                     else:
                         # Formula injection payload test (both CSV check and OFX neutralization)
@@ -282,6 +294,8 @@ class TestReDoSAndDoSImmunity(unittest.TestCase):
             "<OFX>" + "<?" * 4000,
             "<OFX><TAG" + " " * 20000 + ">",
             "<OFX>" + "<" * 64000 + ">",
+            "<?xml " + "A" * 16000 + "?><OFX/>",
+            "<OFX>" + "<LEDGERBAL><BALAMT>0</BALAMT></LEDGERBAL></STMTRS>" * 4000 + "</OFX>",
         ]
 
         for idx, payload in enumerate(payloads):
@@ -305,20 +319,29 @@ class TestReDoSAndDoSImmunity(unittest.TestCase):
             )
 
     def test_hamiltonian_combinatorial_dos_immunity(self) -> None:
-        # 12 identical-date rows with $0.00 amounts would explode 12! = 479M without cap
+        # 1. Size guard: 12 identical-date rows (12! = 479M) rejected in O(1)
         lines = ["Date,Description,Amount,Balance", "2026-01-01,Opening Balance,,100.00"]
         for i in range(12):
             lines.append(f"2026-01-15,ZERO FEE {i},0.00,99.99")
         lines.append("2026-01-31,Closing Balance,,100.00")
 
+        # 2. Step-budget guard: 8-row eligible block where 7 zero-amount rows all chain at 100.00
+        #    and the 8th fails at 99.99 (7! = 5,040 > MAX_HAMILTONIAN_STEPS=5,000)
+        step_lines = ["Date,Description,Amount,Balance", "2026-01-01,Opening Balance,,100.00"]
+        for i in range(7):
+            step_lines.append(f"2026-01-15,ZERO FEE {i},0.00,100.00")
+        step_lines.append("2026-01-15,BAD FINAL,0.00,99.99")
+        step_lines.append("2026-01-31,Closing Balance,,100.00")
+
         with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "dos_block.csv"
-            p.write_text("\n".join(lines), encoding="utf-8")
-            t0 = time.perf_counter()
-            rep = reconcile_csv(p)
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            self.assertEqual(rep.status, "MISMATCH")
-            self.assertLess(elapsed_ms, 50.0, f"Hamiltonian cap failed: {elapsed_ms:.1f}ms")
+            for name, payload_lines in (("dos_12.csv", lines), ("dos_8_steps.csv", step_lines)):
+                p = Path(td) / name
+                p.write_text("\n".join(payload_lines), encoding="utf-8")
+                t0 = time.perf_counter()
+                rep = reconcile_csv(p)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertEqual(rep.status, "MISMATCH")
+                self.assertLess(elapsed_ms, 50.0, f"Hamiltonian cap failed on {name}: {elapsed_ms:.1f}ms")
 
 
 if __name__ == "__main__":

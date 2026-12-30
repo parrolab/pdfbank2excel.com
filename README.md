@@ -102,7 +102,7 @@ Plus optional **OWASP CSV formula-injection auditing** (`--check-csv-safety` / `
 ## 5 Engineering Design Decisions
 
 ### 1. Integer Cents & `Decimal`, Never IEEE-754 Float
-`0.1 + 0.2 != 0.3` breaks strict zero-tolerance reconciliation on multi-page statements. `reconcile.py` parses US (`$1,234.56`), accounting parens (`(45.00)`), Indian Lakh/Crore (`12,34,567.89`, `DR`/`CR`), European decimal comma (`1.234,56`), and space-thousands (`1 234,56 CZK`) directly into Python arbitrary-precision `int` cents. Trailing exact zeros (e.g. brokerage OFX `-00000000001500.0000`) are preserved losslessly; non-zero sub-cent digits are explicitly rejected/flagged rather than silently rounded away.
+`0.1 + 0.2 != 0.3` breaks strict zero-tolerance reconciliation on multi-page statements. `reconcile.py` parses US (`$1,234.56`), accounting parens (`(45.00)`), Indian Lakh/Crore (`12,34,567.89`, `DR`/`CR`), European decimal comma (`1.234,56`), and space-thousands (`1 234,56 CZK`) directly into Python arbitrary-precision `int` cents. Trailing exact zeros (e.g. brokerage OFX `-00000000001500.0000`) are preserved losslessly; non-zero sub-cent digits and ambiguous bare single-comma 3-digit values (`1,234` without a currency or file-level convention) are explicitly rejected rather than silently rounded or shifted by `1,000×`. Mixed currencies (both in OFX and CSV) return `UNVERIFIABLE` instead of summing incompatible units.
 
 ### 2. Zero-Tamper Bounded Same-Date Permutation Verification (DoS-Safe)
 Real bank statements frequently print multiple same-day transactions in arbitrary database order even though the printed running balances follow an exact chronological sequence. Instead of ignoring running-balance checks or mutating printed numbers, `reconcile.py` searches contiguous same-date blocks for a permutation where **every** row satisfies `cur_bal + amount == printed_balance` and the exit balance matches the next row / closing balance. To prevent combinatorial DoS (`k!`), search is strictly capped at `k <= 8` and `5,000` DFS steps with immediate branch pruning — a `$0.01` penny trap can never pass because no permutation changes the integer sum.
@@ -143,8 +143,9 @@ python3 ofx2csv.py <file.{ofx,qfx,qbo}> [options]
 
 | Flag | Description |
 | :--- | :--- |
-| `-o, --output <path>` | Write CSV to file (default: stdout) |
+| `-o, --output <path>` | Write CSV to file (default: stdout; refuses overwriting input file via path/samefile check) |
 | `--preset {standard,quickbooks,xero}` | Column schema: `standard` (full audit), `quickbooks` (3-col `MM/DD/YYYY`), `xero` (`*Date,*Amount,Description,Reference`) |
+| `--account <id>` | Filter export/reconciliation to one `<ACCTID>` (required for `quickbooks`/`xero` on multi-account OFX files) |
 | `--raw-unsafe` | Disable OWASP formula neutralization (testing/comparison only) |
 | `--bom` | Prepend UTF-8 BOM for Excel on Windows |
 | `--reconcile` | Run integer-cent reconciliation check alongside conversion |

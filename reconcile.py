@@ -30,6 +30,7 @@ import datetime
 import io
 import json
 import math
+import os
 import re
 import sys
 from dataclasses import asdict, dataclass, field
@@ -39,6 +40,7 @@ from typing import Optional
 
 from ofx2csv import (
     OfxDocument,
+    _is_valid_thousands_grouping,
     is_formula_injection_risk,
     normalize_monetary_string,
     parse_ofx_file,
@@ -70,10 +72,28 @@ _CURRENCY_CODES = (
     r"USD|EUR|GBP|CAD|AUD|INR|ZAR|SGD|CHF|NZD|CZK|PLN|PHP|MXN|BRL|JPY|KRW|HKD|SEK|NOK|DKK|RON|KZT|NGN"
 )
 _CURRENCY_SYMBOLS = r"[$€£₹¥₱]|R\$|Kč|Kc|zł"
-CURRENCY_PREFIX_RE = re.compile(rf"^(?:{_CURRENCY_CODES}|{_CURRENCY_SYMBOLS})\s*", re.I)
-CURRENCY_SUFFIX_RE = re.compile(rf"\s*(?:{_CURRENCY_CODES}|{_CURRENCY_SYMBOLS})$", re.I)
+CURRENCY_PREFIX_RE = re.compile(rf"^({_CURRENCY_CODES}|{_CURRENCY_SYMBOLS})\s*", re.I)
+CURRENCY_SUFFIX_RE = re.compile(rf"\s*({_CURRENCY_CODES}|{_CURRENCY_SYMBOLS})$", re.I)
 DR_CR_SUFFIX_RE = re.compile(r"(?:^|\s|\d)(DR|CR)\.?$", re.I)
 GLUED_SIGN_SUFFIX_RE = re.compile(r"\(([+-])\)$")
+
+_SYMBOL_TO_CURRENCY = {
+    "€": "EUR",
+    "£": "GBP",
+    "₹": "INR",
+    "₱": "PHP",
+    "r$": "BRL",
+    "kč": "CZK",
+    "kc": "CZK",
+    "zł": "PLN",
+    "$": "$",
+    "¥": "¥",
+}
+_DOLLAR_ISO_CURRENCIES = frozenset({"USD", "CAD", "AUD", "NZD", "SGD", "HKD", "MXN"})
+_YEN_ISO_CURRENCIES = frozenset({"JPY", "CNY"})
+_DOT_DECIMAL_CURRENCIES = frozenset(
+    {"USD", "GBP", "INR", "CAD", "AUD", "NZD", "SGD", "HKD", "MXN", "JPY", "$", "£", "₹", "¥"}
+)
 
 # Exact opening/closing balance row labels inside CSV exports
 _OPENING_ROW_LABELS = frozenset(
@@ -125,7 +145,7 @@ _SUMMARY_ROW_RE = re.compile(
 # Date parsing patterns (strictly linear, bounded quantifiers, no ReDoS)
 _ISO_DATE_RE = re.compile(
     r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})"
-    r"(?:[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$"
+    r"(?:(?:[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?)?(Z|([+-])(\d{2}):?(\d{2}))?)?$"
 )
 _SEP_DATE_RE = re.compile(r"^(\d{1,2})([/.-])(\d{1,2})\2(\d{2,4})$")
 _YEARLESS_NUM_DATE_RE = re.compile(r"^(\d{1,2})([/.-])(\d{1,2})$")
@@ -159,19 +179,46 @@ _MDY_TEXT_RE = re.compile(r"^([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?$")
 _DMY_TEXT_RE = re.compile(r"^(\d{1,2})\s+([A-Za-z]{3,9})\.?(?:,?\s+(\d{4}))?$")
 
 
-def parse_amount_to_cents(raw: str | int | float | Decimal | None) -> Optional[int]:
-    """
-    Parse US/UK, Indian Lakh/Crore, European decimal-comma, space-thousands,
-    parenthesized negatives, glued (-)/(+), or DR/CR amounts to exact integer cents.
+def _normalize_currency_token(raw_tok: str) -> str:
+    low = raw_tok.strip().lower()
+    if low in _SYMBOL_TO_CURRENCY:
+        return _SYMBOL_TO_CURRENCY[low]
+    return raw_tok.strip().upper()
 
-    Never uses IEEE-754 float multiplication. Rejects NaN/Inf and non-zero sub-cent digits.
+
+def _currencies_are_compatible(currencies: set[str]) -> bool:
+    """Return True if all declared/embedded currency markers can represent one single currency."""
+    if len(currencies) <= 1:
+        return True
+    concrete = {c for c in currencies if c not in {"$", "¥"}}
+    if len(concrete) > 1:
+        return False
+    if "$" in currencies and "¥" in currencies:
+        return False
+    if "$" in currencies and concrete and not (concrete <= _DOLLAR_ISO_CURRENCIES):
+        return False
+    if "¥" in currencies and concrete and not (concrete <= _YEN_ISO_CURRENCIES):
+        return False
+    return True
+
+
+def _parse_amount_with_currency(
+    raw: str | int | float | Decimal | None,
+    comma_mode: str = "auto",
+) -> tuple[Optional[int], Optional[str]]:
+    """
+    Parse monetary value into (exact_integer_cents_or_None, normalized_currency_or_None).
+
+    Never uses IEEE-754 float multiplication. Rejects NaN/Inf, conflicting/double signs,
+    malformed internal spacing, ambiguous single-comma 3-digit values without an established
+    convention, and non-zero sub-cent digits.
     """
     if raw is None:
-        return None
+        return None, None
     if isinstance(raw, bool):
         raise ValueError(f"Boolean is not a valid monetary amount: {raw!r}")
     if isinstance(raw, int):
-        return raw * 100
+        return raw * 100, None
     if isinstance(raw, float):
         if not math.isfinite(raw):
             raise ValueError(f"Non-finite monetary amount: {raw!r}")
@@ -184,7 +231,7 @@ def parse_amount_to_cents(raw: str | int | float | Decimal | None) -> Optional[i
         if not isinstance(exp, int):
             raise ValueError(f"Non-finite monetary amount: {raw!r}")
         if not digits:
-            return 0
+            return 0, None
         shift = exp + 2
         if shift >= 0:
             int_val = int("".join(str(d) for d in digits)) * (10**shift)
@@ -193,21 +240,23 @@ def parse_amount_to_cents(raw: str | int | float | Decimal | None) -> Optional[i
             if cut >= len(digits):
                 if any(d != 0 for d in digits):
                     raise ValueError(f"Sub-cent precision not supported in integer-cent mode: {raw!r}")
-                return 0
+                return 0, None
             if any(d != 0 for d in digits[-cut:]):
                 raise ValueError(f"Sub-cent precision not supported in integer-cent mode: {raw!r}")
             int_val = int("".join(str(d) for d in digits[:-cut]))
         if int_val == 0:
-            return 0
-        return -int_val if sign_bit else int_val
+            return 0, None
+        return (-int_val if sign_bit else int_val), None
 
     s = str(raw).strip()
     if not s or s in {"-", "--", "—", "N/A", "n/a", "null", "None"}:
-        return None
+        return None, None
     if len(s) > MAX_AMOUNT_LEN:
         raise ValueError(f"Monetary amount exceeds maximum length ({MAX_AMOUNT_LEN} chars)")
 
     negative = False
+    sign_count = 0
+    currency: Optional[str] = None
 
     # Strip non-breaking / narrow no-break spaces to normal spaces first
     s = s.replace("\u00a0", " ").replace("\u202f", " ").strip()
@@ -215,6 +264,7 @@ def parse_amount_to_cents(raw: str | int | float | Decimal | None) -> Optional[i
     # Glued trailing (+) / (-) e.g. "123.45(-)"
     m_glued = GLUED_SIGN_SUFFIX_RE.search(s)
     if m_glued:
+        sign_count += 1
         if m_glued.group(1) == "-":
             negative = True
         s = s[: m_glued.start()].strip()
@@ -222,44 +272,81 @@ def parse_amount_to_cents(raw: str | int | float | Decimal | None) -> Optional[i
     # Trailing DR/CR indicators (supports "100.00 DR", "100.00DR", "100.00 Cr.")
     dr_cr = DR_CR_SUFFIX_RE.search(s)
     if dr_cr:
+        sign_count += 1
         if dr_cr.group(1).upper() == "DR":
             negative = True
         s = s[: dr_cr.start(1)].strip()
 
     # Accounting parentheses e.g. (125.50) or ($1,234.56)
     if s.startswith("(") and s.endswith(")"):
+        sign_count += 1
         negative = True
         s = s[1:-1].strip()
 
     # Leading sign (before currency)
     if s.startswith("-"):
+        sign_count += 1
         negative = True
         s = s[1:].strip()
     elif s.startswith("+"):
+        sign_count += 1
         s = s[1:].strip()
 
-    # Strip leading/trailing currency symbols or ISO codes
-    s = CURRENCY_PREFIX_RE.sub("", s).strip()
-    s = CURRENCY_SUFFIX_RE.sub("", s).strip()
+    # Extract & strip leading/trailing currency symbols or ISO codes
+    m_cur_pre = CURRENCY_PREFIX_RE.match(s)
+    if m_cur_pre:
+        currency = _normalize_currency_token(m_cur_pre.group(1))
+        s = s[m_cur_pre.end() :].strip()
+    m_cur_suf = CURRENCY_SUFFIX_RE.search(s)
+    if m_cur_suf:
+        suf_cur = _normalize_currency_token(m_cur_suf.group(1))
+        if currency is not None and not _currencies_are_compatible({currency, suf_cur}):
+            raise ValueError(f"Conflicting currencies in monetary amount: {raw!r}")
+        if currency is None or currency in {"$", "¥"}:
+            currency = suf_cur
+        s = s[: m_cur_suf.start()].strip()
 
     # Sign after currency symbol (e.g. "$-45.00" or "EUR -84,56")
     if s.startswith("-"):
+        sign_count += 1
         negative = True
         s = s[1:].strip()
     elif s.startswith("+"):
+        sign_count += 1
         s = s[1:].strip()
 
     # Trailing sign (e.g. "84,56-")
     if s.endswith("-") and len(s) > 1:
+        sign_count += 1
         negative = True
         s = s[:-1].strip()
     elif s.endswith("+") and len(s) > 1:
+        sign_count += 1
         s = s[:-1].strip()
 
-    # Remove spaces used as thousands separators (e.g. "1 234,56" or "1 234.56")
-    s = s.replace(" ", "")
+    if sign_count > 1:
+        raise ValueError(f"Malformed or conflicting signs in monetary amount: {raw!r}")
 
-    norm = normalize_monetary_string(s)
+    # Validate space-thousands grouping before removing internal spaces (rejects "1 2 3.00")
+    if " " in s:
+        sep_idx = max(s.rfind("."), s.rfind(","))
+        int_part = s[:sep_idx] if sep_idx != -1 else s
+        frac_part = s[sep_idx:] if sep_idx != -1 else ""
+        if " " in frac_part:
+            raise ValueError(f"Unparseable monetary amount: {raw!r}")
+        space_parts = int_part.split(" ")
+        if not _is_valid_thousands_grouping(space_parts, allow_indian=False):
+            raise ValueError(f"Malformed space-thousands grouping in monetary amount: {raw!r}")
+        s = "".join(space_parts) + frac_part
+
+    eff_comma_mode = comma_mode
+    if eff_comma_mode == "auto":
+        if currency in _DOT_DECIMAL_CURRENCIES:
+            eff_comma_mode = "thousands"
+        else:
+            eff_comma_mode = "strict"
+
+    norm = normalize_monetary_string(s, comma_mode=eff_comma_mode)
     if norm is None:
         raise ValueError(f"Unparseable monetary amount: {raw!r}")
 
@@ -273,8 +360,31 @@ def parse_amount_to_cents(raw: str | int | float | Decimal | None) -> Optional[i
 
     cents = int(whole_str) * 100 + int(frac.ljust(2, "0"))
     if cents == 0:
-        return 0
-    return -cents if negative else cents
+        return 0, currency
+    return (-cents if negative else cents), currency
+
+
+def parse_amount_to_cents(
+    raw: str | int | float | Decimal | None,
+    comma_mode: str = "auto",
+) -> Optional[int]:
+    """
+    Parse US/UK, Indian Lakh/Crore, European decimal-comma, space-thousands,
+    parenthesized negatives, glued (-)/(+), or DR/CR amounts to exact integer cents.
+
+    Never uses IEEE-754 float multiplication. Rejects NaN/Inf and non-zero sub-cent digits.
+    """
+    cents, _ = _parse_amount_with_currency(raw, comma_mode=comma_mode)
+    return cents
+
+
+def _parse_explicit_anchor_arg(flag_name: str, raw: Optional[str], comma_mode: str = "auto") -> Optional[int]:
+    if raw is None:
+        return None
+    cents = parse_amount_to_cents(raw, comma_mode=comma_mode)
+    if cents is None:
+        raise ValueError(f"Invalid {flag_name} balance value: {raw!r}")
+    return cents
 
 
 def format_cents(cents: int) -> str:
@@ -369,14 +479,14 @@ def _pick_column(headers: list[str], candidates: tuple[str, ...]) -> Optional[st
 
 
 def _infer_slash_date_order(raw_dates: list[str]) -> str:
-    """Infer 'dmy' vs 'mdy' across all slash/dash dates in a file."""
+    """Infer 'dmy' vs 'mdy' across all dated and yearless numeric slash/dash dates in a file."""
     dmy_votes = 0
     mdy_votes = 0
     for s in raw_dates:
         s = s.strip()
         if not s or len(s) > MAX_DATE_LEN:
             continue
-        m = _SEP_DATE_RE.match(s)
+        m = _SEP_DATE_RE.match(s) or _YEARLESS_NUM_DATE_RE.match(s)
         if not m:
             continue
         a, sep, b = int(m.group(1)), m.group(2), int(m.group(3))
@@ -395,7 +505,7 @@ def _parse_date_string(raw: str, sep_order: str) -> tuple[Optional[datetime.date
     Returns (date_obj, is_valid):
       - (date, True) for valid dated rows
       - (None, True) for empty or yearless/unparseable-format non-date text
-      - (None, False) when text clearly looks like a calendar date but is illegal (e.g. 2025-02-29)
+      - (None, False) when text clearly looks like a calendar date/timestamp but is illegal
     """
     s = (raw or "").strip()
     if not s:
@@ -407,9 +517,19 @@ def _parse_date_string(raw: str, sep_order: str) -> tuple[Optional[datetime.date
     if m_iso:
         y, mo, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
         try:
-            return datetime.date(y, mo, d), True
+            dt = datetime.date(y, mo, d)
         except ValueError:
             return None, False
+        if m_iso.group(4) is not None:
+            hh, mm = int(m_iso.group(4)), int(m_iso.group(5))
+            ss = int(m_iso.group(6)) if m_iso.group(6) is not None else 0
+            if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+                return None, False
+        if m_iso.group(9) is not None:
+            tz_h, tz_m = int(m_iso.group(9)), int(m_iso.group(10))
+            if not (0 <= tz_h <= 23 and 0 <= tz_m <= 59):
+                return None, False
+        return dt, True
 
     m_sep = _SEP_DATE_RE.match(s)
     if m_sep:
@@ -703,12 +823,32 @@ def _try_same_date_hamiltonian_resolution(
                 sim_bal = r.balance_cents
 
         if not block_ok and cur_bal is not None and 2 <= len(block) <= MAX_HAMILTONIAN_BLOCK:
-            # Determine expected exit balance from next balanced row or closing balance
+            # Determine expected exit balance safely without locking onto a potentially
+            # scrambled adjacent same-date block.
             expected_end: Optional[int] = None
+            next_is_singleton = False
             if j < n and txns[j].balance_cents is not None:
+                if j + 1 == n:
+                    next_is_singleton = True
+                else:
+                    k1 = (
+                        txns[j].parsed_date.isoformat()
+                        if txns[j].parsed_date is not None
+                        else txns[j].date_raw.strip()
+                    )
+                    k2 = (
+                        txns[j + 1].parsed_date.isoformat()
+                        if txns[j + 1].parsed_date is not None
+                        else txns[j + 1].date_raw.strip()
+                    )
+                    next_is_singleton = not k1 or k1 != k2
+            if next_is_singleton:
+                assert txns[j].balance_cents is not None
                 expected_end = txns[j].balance_cents - txns[j].signed_cents
             elif j == n and closing_cents is not None:
                 expected_end = closing_cents
+            else:
+                expected_end = cur_bal + sum(r.signed_cents for r in block)
 
             reordered = _find_hamiltonian_block_order(block, cur_bal, expected_end)
             if reordered is not None:
@@ -735,6 +875,30 @@ def _try_same_date_hamiltonian_resolution(
     return result, reorders
 
 
+def _compute_closing_and_trailing(
+    rows: list[_TxnRow],
+    explicit_closing: Optional[int],
+    closing_is_explicit: bool,
+) -> tuple[Optional[int], bool]:
+    """Compute (effective_closing_cents, trailing_unbalanced) for a given row orientation."""
+    if not rows:
+        return explicit_closing, False
+    balanced_indices = [idx for idx, t in enumerate(rows) if t.balance_cents is not None]
+    trailing_unbalanced = bool(balanced_indices and balanced_indices[-1] < len(rows) - 1)
+    if closing_is_explicit:
+        return explicit_closing, trailing_unbalanced
+    if balanced_indices and not trailing_unbalanced:
+        return rows[-1].balance_cents, False
+    return None, trailing_unbalanced
+
+
+def _dates_strictly_descending(rows: list[_TxnRow]) -> bool:
+    dated = [t.parsed_date for t in rows if t.parsed_date is not None]
+    if len(dated) < 2:
+        return False
+    return dated[0] > dated[-1] and all(dated[i] >= dated[i + 1] for i in range(len(dated) - 1))
+
+
 def _reconcile_transactions(
     source: str,
     input_format: str,
@@ -747,6 +911,7 @@ def _reconcile_transactions(
     extra_notes: list[str],
     hard_integrity_errors: Optional[list[str]] = None,
     force_unverifiable: bool = False,
+    anchor_date_anomalies: Optional[list[DateAnomaly]] = None,
 ) -> ReconciliationReport:
     notes = list(extra_notes)
     integrity_errors = list(hard_integrity_errors or [])
@@ -768,38 +933,64 @@ def _reconcile_transactions(
     total_debits = sum(-t.signed_cents for t in txns if t.signed_cents < 0)
 
     # Infer closing balance ONLY when all trailing rows are balanced (never skip trailing unverified rows)
-    inferred_closing = closing_cents
-    trailing_unbalanced = False
-    if txns:
-        balanced_indices = [idx for idx, t in enumerate(txns) if t.balance_cents is not None]
-        if balanced_indices and balanced_indices[-1] < len(txns) - 1:
-            trailing_unbalanced = True
-        if inferred_closing is None and balanced_indices and not trailing_unbalanced:
-            inferred_closing = txns[-1].balance_cents
+    inferred_closing, trailing_unbalanced = _compute_closing_and_trailing(
+        txns, closing_cents, closing_is_explicit
+    )
 
     order_detected = "asc"
     same_date_reorders: list[SameDateReorder] = []
     rb_checked, mismatches = _check_chain(txns, opening_cents)
 
-    # Check if statement is strictly reverse-chronological (newest-first)
-    if mismatches and len(txns) >= 2:
+    # Check if statement is reverse-chronological (newest-first)
+    if len(txns) >= 2 and (mismatches or _dates_strictly_descending(txns)):
         rev_txns = list(reversed(txns))
-        rev_closing = inferred_closing
-        if not closing_is_explicit and rev_txns[-1].balance_cents is not None:
-            rev_closing = rev_txns[-1].balance_cents
+        rev_closing, rev_trailing_unbal = _compute_closing_and_trailing(
+            rev_txns, closing_cents, closing_is_explicit
+        )
         rev_checked, rev_mismatches = _check_chain(rev_txns, opening_cents)
-        if rev_checked > 0 and len(rev_mismatches) == 0:
-            eq_ok = (
-                opening_cents is None
-                or rev_closing is None
-                or (opening_cents + total_credits - total_debits == rev_closing)
+        rev_reorders: list[SameDateReorder] = []
+        if rev_mismatches and _dates_strictly_descending(txns):
+            # Support reverse-chronological statements that also contain same-date scrambles
+            target_rev_closing = rev_closing if closing_is_explicit else None
+            cand_rev, cand_rev_reorders = _try_same_date_hamiltonian_resolution(
+                rev_txns, opening_cents, target_rev_closing
             )
-            if eq_ok:
-                txns = rev_txns
-                inferred_closing = rev_closing
-                order_detected = "desc"
-                rb_checked, mismatches = rev_checked, rev_mismatches
-                notes.append("Reverse-chronological (newest-first) ledger order verified cleanly.")
+            if cand_rev_reorders:
+                c_chk, c_mm = _check_chain(cand_rev, opening_cents)
+                if len(c_mm) == 0:
+                    rev_txns = cand_rev
+                    rev_reorders = cand_rev_reorders
+                    rev_checked, rev_mismatches = c_chk, c_mm
+                    rev_closing, rev_trailing_unbal = _compute_closing_and_trailing(
+                        rev_txns, closing_cents, closing_is_explicit
+                    )
+
+        eq_ok = (
+            opening_cents is None
+            or rev_closing is None
+            or (opening_cents + total_credits - total_debits == rev_closing)
+        )
+        accept_reverse = False
+        if mismatches:
+            accept_reverse = rev_checked > 0 and len(rev_mismatches) == 0 and eq_ok
+        else:
+            # No chain mismatches in ascending order, but dates are strictly descending
+            # (e.g. balance-less or zero-activity newest-first export)
+            accept_reverse = len(rev_mismatches) == 0 and eq_ok
+
+        if accept_reverse:
+            txns = rev_txns
+            inferred_closing = rev_closing
+            trailing_unbalanced = rev_trailing_unbal
+            order_detected = "desc"
+            rb_checked, mismatches = rev_checked, rev_mismatches
+            same_date_reorders = rev_reorders
+            notes.append("Reverse-chronological (newest-first) ledger order verified cleanly.")
+            if rev_reorders:
+                notes.append(
+                    f"Verified {len(rev_reorders)} same-date out-of-order block(s) via "
+                    f"exact integer-cent bounded permutation search without altering any printed numbers."
+                )
 
     # Compute statement equation before trying same-date Hamiltonian reordering
     computed_closing: Optional[int] = None
@@ -819,12 +1010,14 @@ def _reconcile_transactions(
         )
         if cand_reorders:
             cand_checked, cand_mismatches = _check_chain(cand_txns, opening_cents)
-            cand_closing = inferred_closing
-            cand_diff = statement_diff
-            if not closing_is_explicit and not trailing_unbalanced and cand_txns[-1].balance_cents is not None:
-                cand_closing = cand_txns[-1].balance_cents
-                if computed_closing is not None:
-                    cand_diff = cand_closing - computed_closing
+            cand_closing, cand_trailing_unbal = _compute_closing_and_trailing(
+                cand_txns, closing_cents, closing_is_explicit
+            )
+            cand_diff = (
+                (cand_closing - computed_closing)
+                if (computed_closing is not None and cand_closing is not None)
+                else None
+            )
             improved_chain = len(cand_mismatches) < len(mismatches)
             eq_clean = cand_diff is None or cand_diff == 0
             if improved_chain and (statement_diff is None or statement_diff == 0 or eq_clean):
@@ -832,6 +1025,7 @@ def _reconcile_transactions(
                 same_date_reorders = cand_reorders
                 rb_checked, mismatches = cand_checked, cand_mismatches
                 inferred_closing = cand_closing
+                trailing_unbalanced = cand_trailing_unbal
                 statement_diff = cand_diff
                 notes.append(
                     f"Verified {len(cand_reorders)} same-date out-of-order block(s) via "
@@ -839,7 +1033,7 @@ def _reconcile_transactions(
                 )
 
     # Check dates (txns is already normalized to chronological ascending order)
-    date_anomalies = _analyze_dates(txns)
+    date_anomalies = list(anchor_date_anomalies or []) + _analyze_dates(txns)
     hard_date_errors = [
         a for a in date_anomalies if a.kind in ("invalid_date", "cross_year_rollback")
     ]
@@ -913,18 +1107,45 @@ def _decode_csv_bytes(raw: bytes, path: Path) -> str:
     raise ValueError(f"Unable to decode CSV file: {path}")
 
 
-def _detect_csv_delimiter(text: str) -> str:
-    """Detect comma vs semicolon/tab delimiter from the header line (supports European semicolon CSVs)."""
-    for line in text.splitlines():
-        if line.strip():
-            if "," in line:
-                return ","
-            if ";" in line:
-                return ";"
-            if "\t" in line:
-                return "\t"
-            return ","
-    return ","
+def _detect_csv_delimiter(header_line: str) -> str:
+    """Detect comma vs semicolon/tab delimiter outside quoted cells on the CSV header line."""
+    counts = {",": 0, ";": 0, "\t": 0}
+    in_quotes = False
+    for ch in header_line:
+        if ch == '"':
+            in_quotes = not in_quotes
+        elif not in_quotes and ch in counts:
+            counts[ch] += 1
+    best_delim = ","
+    best_count = counts[","]
+    for delim in (";", "\t"):
+        if counts[delim] > best_count:
+            best_delim = delim
+            best_count = counts[delim]
+    return best_delim
+
+
+_EU_COMMA_SIGNAL_RE = re.compile(r"(?:\d\.\d{3},\d|\d,\d{1,2}(?!\d))")
+_US_DOT_SIGNAL_RE = re.compile(r"(?:\d,\d{3}\.\d|\d\.\d{1,2}(?!\d))")
+
+
+def _infer_csv_comma_mode(cells: list[str]) -> str:
+    """Infer file-wide numeric convention ('decimal' vs 'thousands' vs 'strict') from unambiguous cells."""
+    eu_votes = 0
+    us_votes = 0
+    for raw in cells:
+        s = (raw or "").strip()
+        if not s or len(s) > MAX_AMOUNT_LEN:
+            continue
+        if _EU_COMMA_SIGNAL_RE.search(s):
+            eu_votes += 1
+        elif _US_DOT_SIGNAL_RE.search(s):
+            us_votes += 1
+    if eu_votes > 0 and us_votes == 0:
+        return "decimal"
+    if us_votes > 0 and eu_votes == 0:
+        return "thousands"
+    return "strict"
 
 
 def reconcile_csv(
@@ -934,8 +1155,18 @@ def reconcile_csv(
     check_csv_safety: bool = False,
 ) -> ReconciliationReport:
     text = _decode_csv_bytes(path.read_bytes(), path)
-    delimiter = _detect_csv_delimiter(text)
-    reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=delimiter)
+    # Skip leading blank lines before header recognition while preserving physical line numbers
+    all_lines = text.splitlines(keepends=True)
+    first_nonempty_idx = 0
+    while first_nonempty_idx < len(all_lines) and not all_lines[first_nonempty_idx].strip():
+        first_nonempty_idx += 1
+    if first_nonempty_idx >= len(all_lines):
+        raise ValueError(f"Empty CSV or missing header row: {path}")
+
+    header_line = all_lines[first_nonempty_idx]
+    delimiter = _detect_csv_delimiter(header_line)
+    trimmed_text = "".join(all_lines[first_nonempty_idx:])
+    reader = csv.DictReader(io.StringIO(trimmed_text, newline=""), delimiter=delimiter)
     if not reader.fieldnames:
         raise ValueError(f"Empty CSV or missing header row: {path}")
 
@@ -966,24 +1197,41 @@ def reconcile_csv(
     debit_col = _pick_column(headers, ("debit", "withdrawal", "withdrawals", "outflow", "dr"))
     credit_col = _pick_column(headers, ("credit", "deposit", "deposits", "inflow", "cr"))
     bal_col = _pick_column(headers, ("balance", "running balance", "running_balance", "closing balance"))
+    currency_col = _pick_column(headers, ("currency", "ccy", "curr", "iso currency"))
 
     if not amount_col and not (debit_col or credit_col):
         raise ValueError("CSV must include an 'Amount' column or 'Debit'/'Credit' columns.")
 
-    raw_rows = list(reader)
-    opening_cents = parse_amount_to_cents(opening) if opening is not None else None
-    closing_cents = parse_amount_to_cents(closing) if closing is not None else None
+    # Capture physical 1-based start line of every CSV record (handles multiline quoted cells & leading blanks)
+    numbered_rows: list[tuple[int, dict[str, str]]] = []
+    prev_line_num = reader.line_num
+    for row in reader:
+        phys_line = first_nonempty_idx + prev_line_num + 1
+        numbered_rows.append((phys_line, row))
+        prev_line_num = reader.line_num
+
+    monetary_cells: list[str] = []
+    for _, row in numbered_rows:
+        for col in (amount_col, debit_col, credit_col, bal_col):
+            if col:
+                monetary_cells.append(row.get(col) or "")
+    csv_comma_mode = _infer_csv_comma_mode(monetary_cells)
+
+    opening_cents = _parse_explicit_anchor_arg("--opening", opening, comma_mode=csv_comma_mode)
+    closing_cents = _parse_explicit_anchor_arg("--closing", closing, comma_mode=csv_comma_mode)
     closing_is_explicit = closing_cents is not None
     file_opening_cents: Optional[int] = None
     file_closing_cents: Optional[int] = None
 
     sep_order = _infer_slash_date_order(
-        [((r.get(date_col) or "") if date_col else "") for r in raw_rows] if date_col else []
+        [((r.get(date_col) or "") if date_col else "") for _, r in numbered_rows] if date_col else []
     )
 
     formula_warnings: list[FormulaWarning] = []
     txns: list[_TxnRow] = []
     integrity_errors: list[str] = []
+    anchor_date_anomalies: list[DateAnomaly] = []
+    observed_currencies: set[str] = set()
 
     text_check_cols = [
         h
@@ -991,7 +1239,7 @@ def reconcile_csv(
         if h not in {amount_col, debit_col, credit_col, bal_col}
     ]
 
-    for idx, row in enumerate(raw_rows, start=2):  # 1-based CSV line number (header = 1)
+    for idx, row in numbered_rows:
         extra_cells = row.get(None)
         if extra_cells and any((c or "").strip() for c in extra_cells):
             integrity_errors.append(
@@ -1000,6 +1248,9 @@ def reconcile_csv(
 
         desc = ((row.get(desc_col) or "") if desc_col else "").strip()
         date_val = ((row.get(date_col) or "") if date_col else "").strip()
+        row_cur_cell = ((row.get(currency_col) or "") if currency_col else "").strip()
+        if row_cur_cell:
+            observed_currencies.add(_normalize_currency_token(row_cur_cell))
 
         if check_csv_safety:
             for col_name in text_check_cols:
@@ -1010,21 +1261,60 @@ def reconcile_csv(
                     )
 
         low_desc = desc.lower()
-        row_bal = parse_amount_to_cents(row.get(bal_col)) if bal_col else None
+        row_bal: Optional[int] = None
+        if bal_col:
+            row_bal, bal_cur = _parse_amount_with_currency(row.get(bal_col), comma_mode=csv_comma_mode)
+            if bal_cur:
+                observed_currencies.add(bal_cur)
 
-        signed_cents: Optional[int] = None
+        amt_val: Optional[int] = None
         if amount_col and (row.get(amount_col) or "").strip():
-            signed_cents = parse_amount_to_cents(row.get(amount_col))
-        else:
-            d_val = parse_amount_to_cents(row.get(debit_col)) if debit_col else None
-            c_val = parse_amount_to_cents(row.get(credit_col)) if credit_col else None
+            amt_val, amt_cur = _parse_amount_with_currency(row.get(amount_col), comma_mode=csv_comma_mode)
+            if amt_cur:
+                observed_currencies.add(amt_cur)
+
+        dc_val: Optional[int] = None
+        if debit_col or credit_col:
+            d_val: Optional[int] = None
+            c_val: Optional[int] = None
+            if debit_col:
+                d_val, d_cur = _parse_amount_with_currency(row.get(debit_col), comma_mode=csv_comma_mode)
+                if d_cur:
+                    observed_currencies.add(d_cur)
+            if credit_col:
+                c_val, c_cur = _parse_amount_with_currency(row.get(credit_col), comma_mode=csv_comma_mode)
+                if c_cur:
+                    observed_currencies.add(c_cur)
             if d_val is not None or c_val is not None:
-                signed_cents = (abs(c_val) if c_val is not None else 0) - (
+                dc_val = (abs(c_val) if c_val is not None else 0) - (
                     abs(d_val) if d_val is not None else 0
                 )
 
+        signed_cents: Optional[int] = None
+        if amt_val is not None and dc_val is not None:
+            if amt_val != dc_val:
+                integrity_errors.append(
+                    f"Line {idx} ({desc}) has conflicting Amount ({format_cents(amt_val)}) "
+                    f"vs Debit/Credit ({format_cents(dc_val)})."
+                )
+            signed_cents = amt_val
+        elif amt_val is not None:
+            signed_cents = amt_val
+        elif dc_val is not None:
+            signed_cents = dc_val
+
         if low_desc in _OPENING_ROW_LABELS:
-            if signed_cents is not None:
+            _, anchor_dt_ok = _parse_date_string(date_val, sep_order)
+            if not anchor_dt_ok:
+                anchor_date_anomalies.append(
+                    DateAnomaly(
+                        row_number=idx,
+                        date=date_val,
+                        kind="invalid_date",
+                        detail=f"Invalid calendar date {date_val!r} on opening-balance row",
+                    )
+                )
+            if signed_cents is not None and signed_cents != 0:
                 integrity_errors.append(
                     f"Line {idx} ({desc}) has an unexpected transaction amount ({format_cents(signed_cents)}) "
                     f"on an opening-balance row."
@@ -1041,7 +1331,17 @@ def reconcile_csv(
                     opening_cents = row_bal
             continue
         if low_desc in _CLOSING_ROW_LABELS:
-            if signed_cents is not None:
+            _, anchor_dt_ok = _parse_date_string(date_val, sep_order)
+            if not anchor_dt_ok:
+                anchor_date_anomalies.append(
+                    DateAnomaly(
+                        row_number=idx,
+                        date=date_val,
+                        kind="invalid_date",
+                        detail=f"Invalid calendar date {date_val!r} on closing-balance row",
+                    )
+                )
+            if signed_cents is not None and signed_cents != 0:
                 integrity_errors.append(
                     f"Line {idx} ({desc}) has an unexpected transaction amount ({format_cents(signed_cents)}) "
                     f"on a closing-balance row."
@@ -1082,6 +1382,15 @@ def reconcile_csv(
             )
         )
 
+    extra_notes: list[str] = []
+    mixed_currency_unverifiable = False
+    if not _currencies_are_compatible(observed_currencies):
+        mixed_currency_unverifiable = True
+        extra_notes.append(
+            f"CSV contains incompatible currencies ({', '.join(sorted(observed_currencies))}); "
+            f"refusing to aggregate balances across currencies."
+        )
+
     return _reconcile_transactions(
         source=str(path),
         input_format="csv",
@@ -1091,8 +1400,10 @@ def reconcile_csv(
         closing_is_explicit=closing_is_explicit,
         formula_warnings=formula_warnings,
         duplicate_fitids=[],
-        extra_notes=[],
+        extra_notes=extra_notes,
         hard_integrity_errors=integrity_errors,
+        force_unverifiable=mixed_currency_unverifiable,
+        anchor_date_anomalies=anchor_date_anomalies,
     )
 
 
@@ -1103,8 +1414,8 @@ def reconcile_ofx_document(
     check_csv_safety: bool = False,
 ) -> ReconciliationReport:
     """Reconcile an already-parsed OFX/QFX/QBO document in exact integer cents."""
-    opening_cents = parse_amount_to_cents(opening) if opening is not None else None
-    closing_cents = parse_amount_to_cents(closing) if closing is not None else None
+    opening_cents = _parse_explicit_anchor_arg("--opening", opening)
+    closing_cents = _parse_explicit_anchor_arg("--closing", closing)
     closing_is_explicit = closing_cents is not None
 
     notes: list[str] = []
@@ -1237,11 +1548,73 @@ def reconcile_ofx_document(
         rb_checked = 0
         mismatches: list[RowMismatch] = []
         date_anomalies: list[DateAnomaly] = []
-        for grp in acct_txn_groups:
-            c_rb, c_mm = _check_chain(grp, opening_cents=None)
+        same_date_reorders_multi: list[SameDateReorder] = []
+        any_desc = False
+
+        def _check_account_tail(
+            acct_obj, rows_list: list[_TxnRow]
+        ) -> tuple[int, list[RowMismatch]]:
+            c_rb, c_mm = _check_chain(rows_list, opening_cents=None)
+            if acct_obj.ledger_balance_cents is not None and rows_list:
+                bal_indices = [k for k, r in enumerate(rows_list) if r.balance_cents is not None]
+                if bal_indices:
+                    last_k = bal_indices[-1]
+                    last_row = rows_list[last_k]
+                    assert last_row.balance_cents is not None
+                    tail_expected = last_row.balance_cents + sum(
+                        r.signed_cents for r in rows_list[last_k + 1 :]
+                    )
+                    c_rb += 1
+                    if tail_expected != acct_obj.ledger_balance_cents:
+                        diff = acct_obj.ledger_balance_cents - tail_expected
+                        c_mm.append(
+                            RowMismatch(
+                                row_number=last_row.row_number,
+                                date=last_row.date_raw,
+                                description=(
+                                    f"{last_row.description} (vs Account "
+                                    f"{acct_obj.account_id or '(default)'} <LEDGERBAL>)"
+                                ),
+                                expected_balance_cents=tail_expected,
+                                printed_balance_cents=acct_obj.ledger_balance_cents,
+                                diff_cents=diff,
+                                suspected_cause="penny_trap" if abs(diff) == 1 else "",
+                            )
+                        )
+            return c_rb, c_mm
+
+        for acct_obj, grp in zip(doc.accounts, acct_txn_groups):
+            work_grp = grp
+            c_rb, c_mm = _check_account_tail(acct_obj, work_grp)
+            # Support reverse-chronological ordering per account cleanly
+            if len(work_grp) >= 2 and (c_mm or _dates_strictly_descending(work_grp)):
+                rev_grp = list(reversed(work_grp))
+                r_rb, r_mm = _check_account_tail(acct_obj, rev_grp)
+                if (c_mm and r_rb > 0 and len(r_mm) == 0) or (not c_mm and len(r_mm) == 0):
+                    work_grp = rev_grp
+                    c_rb, c_mm = r_rb, r_mm
+                    any_desc = True
+            # Attempt same-date Hamiltonian check within the account if needed
+            if c_mm and work_grp:
+                # Infer account opening when <LEDGERBAL> is available
+                acct_open = (
+                    acct_obj.ledger_balance_cents - sum(r.signed_cents for r in work_grp)
+                    if acct_obj.ledger_balance_cents is not None
+                    else None
+                )
+                if acct_open is not None:
+                    cand_grp, cand_re = _try_same_date_hamiltonian_resolution(
+                        work_grp, acct_open, acct_obj.ledger_balance_cents
+                    )
+                    if cand_re:
+                        h_rb, h_mm = _check_account_tail(acct_obj, cand_grp)
+                        if len(h_mm) < len(c_mm):
+                            work_grp = cand_grp
+                            c_rb, c_mm = h_rb, h_mm
+                            same_date_reorders_multi.extend(cand_re)
             rb_checked += c_rb
             mismatches.extend(c_mm)
-            date_anomalies.extend(_analyze_dates(grp))
+            date_anomalies.extend(_analyze_dates(work_grp))
 
         hard_date_errors = [
             a for a in date_anomalies if a.kind in ("invalid_date", "cross_year_rollback")
@@ -1273,9 +1646,9 @@ def reconcile_ofx_document(
             running_balance_mismatches=mismatches,
             csv_formula_warnings=formula_warnings,
             input_format="ofx",
-            order_detected="asc",
+            order_detected="desc" if any_desc else "asc",
             date_anomalies=date_anomalies,
-            same_date_reorders=[],
+            same_date_reorders=same_date_reorders_multi,
             summary_row_warnings=summary_warnings,
             duplicate_fitids=sorted(set(duplicate_fitids)),
             notes=all_notes,
@@ -1469,10 +1842,19 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"Input error: {sanitize_terminal_text(str(exc))}", file=sys.stderr)
         return 2
 
-    if args.json:
-        print(json.dumps(asdict(report), indent=2))
-    else:
-        _print_human_report(report)
+    try:
+        if args.json:
+            print(json.dumps(asdict(report), indent=2))
+        else:
+            _print_human_report(report)
+    except BrokenPipeError:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except OSError:
+            pass
+        return 141
 
     if report.status == "MISMATCH":
         return 1

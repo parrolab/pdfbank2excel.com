@@ -83,4 +83,4 @@ cd pdfbank2excel.com
 python3 -m unittest discover -v
 ```
 
-This runs all unit tests, the `1,000`-case seeded adversarial fuzzer (`seed=20261230`), the `19`-payload ReDoS torture suite (including `20,000`-char padded tag attributes, `64,000×` repeated `<`, and `4,000×` unclosed CDATA/comment/PI sequences), and the bounded same-date permutation DoS test using only Python 3.9+ standard library modules.
+This runs all unit tests, the `1,000`-case seeded adversarial fuzzer (`seed=20261230`), the `21`-payload ReDoS/quadratic torture suite (including `16,000`-char XML PI identifiers, `4,000×` repeated `LEDGERBAL/STMTRS` sections, `20,000`-char padded tag attributes, `64,000×` repeated `<`, and `4,000×` unclosed CDATA/comment/PI sequences), and both bounded same-date permutation DoS guards (`k <= 8` size guard + `5,000`-step DFS budget) using only Python 3.9+ standard library modules.

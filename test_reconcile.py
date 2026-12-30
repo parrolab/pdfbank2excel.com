@@ -49,7 +49,9 @@ class TestIntegerCentParsing(unittest.TestCase):
         from decimal import localcontext
 
         self.assertEqual(parse_amount_to_cents("-00000000001500.0000"), -150000)
-        self.assertEqual(parse_amount_to_cents("1,234"), 123400)
+        self.assertEqual(parse_amount_to_cents("$1,234"), 123400)
+        self.assertEqual(parse_amount_to_cents("1,234", comma_mode="thousands"), 123400)
+        self.assertEqual(parse_amount_to_cents("1,230", comma_mode="decimal"), 123)
         self.assertEqual(parse_amount_to_cents("1,0000"), 100)
         self.assertEqual(parse_amount_to_cents(Decimal("123.45")), 12345)
         self.assertEqual(parse_amount_to_cents(10), 1000)
@@ -64,18 +66,24 @@ class TestIntegerCentParsing(unittest.TestCase):
             parse_amount_to_cents(Decimal("123456789012345678901234567.89")),
             12345678901234567890123456789,
         )
-        with self.assertRaises(ValueError):
-            parse_amount_to_cents(Decimal("1.00000000000000000000000000001"))
-        with self.assertRaises(ValueError):
-            parse_amount_to_cents("1,2345")
-        with self.assertRaises(ValueError):
-            parse_amount_to_cents("12.345")
-        with self.assertRaises(ValueError):
-            parse_amount_to_cents(float("nan"))
-        with self.assertRaises(ValueError):
-            parse_amount_to_cents(float("inf"))
-        with self.assertRaises(ValueError):
-            parse_amount_to_cents(True)  # type: ignore[arg-type]
+        for bad in (
+            Decimal("1.00000000000000000000000000001"),
+            "1,234",
+            "1,2345",
+            "12.345",
+            "--1",
+            "-+1",
+            "+-1",
+            "-10.00-",
+            "(-10.00)",
+            "1 2 3.00",
+            "$10 EUR",
+            float("nan"),
+            float("inf"),
+            True,
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
+                parse_amount_to_cents(bad)  # type: ignore[arg-type]
 
     def test_format_cents(self) -> None:
         self.assertEqual(format_cents(0), "0.00")
@@ -460,6 +468,201 @@ class TestReconciliationFixtures(unittest.TestCase):
             r_semi = reconcile_csv(p_semi)
             self.assertEqual(r_semi.status, "PASS")
             self.assertEqual(r_semi.closing_cents, 99450)
+
+    def test_second_pass_adversarial_regressions(self) -> None:
+        from ofx2csv import parse_ofx_text
+        from reconcile import reconcile_ofx_document
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            # 1. P0: Reverse-chronological CSV with unbalanced newest row must NEVER silent-PASS
+            p_rev_trap = td_path / "rev_unbal_trap.csv"
+            p_rev_trap.write_text(
+                "Date,Description,Amount,Balance\n"
+                "2026-01-20,FAKE NEWEST,-200.00,\n"
+                "2026-01-10,CLIENT DEPOSIT,200.00,1175.00\n"
+                "2026-01-05,OFFICE SUPPLY,-25.00,975.00\n"
+                "2026-01-01,Opening Balance,,1000.00\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(reconcile_csv(p_rev_trap).status, "UNVERIFIABLE")
+
+            # 2. Reverse-chronological CSV with oldest row missing balance must PASS once normalized
+            p_rev_old_unbal = td_path / "rev_old_unbal.csv"
+            p_rev_old_unbal.write_text(
+                "Date,Amount,Balance\n"
+                "2026-01-03,3,6\n"
+                "2026-01-02,2,3\n"
+                "2026-01-01,1,\n",
+                encoding="utf-8",
+            )
+            r_rev_old = reconcile_csv(p_rev_old_unbal, opening="0")
+            self.assertEqual(r_rev_old.status, "PASS")
+            self.assertEqual(r_rev_old.order_detected, "desc")
+
+            # 3. Reverse-chronological zero-activity ledger must normalize without false rollback
+            p_rev_zero = td_path / "rev_zero.csv"
+            p_rev_zero.write_text(
+                "Date,Amount,Balance\n2026-12-30,0,0\n2026-01-01,0,0\n",
+                encoding="utf-8",
+            )
+            r_rev_zero = reconcile_csv(p_rev_zero, opening="0")
+            self.assertEqual(r_rev_zero.status, "PASS")
+            self.assertEqual(r_rev_zero.order_detected, "desc")
+
+            # 4. Reverse-chronological statement with same-date scramble resolves cleanly
+            p_rev_sd = td_path / "rev_sd.csv"
+            p_rev_sd.write_text(
+                "Date,Description,Amount,Balance\n"
+                "2026-01-31,Closing Balance,,1100.00\n"
+                "2026-01-20,UTILITY,-75.00,1100.00\n"
+                "2026-01-15,A,-5.00,1175.00\n"
+                "2026-01-15,B,200.00,1200.00\n"
+                "2026-01-15,C,-20.00,1180.00\n"
+                "2026-01-01,Opening Balance,,1000.00\n",
+                encoding="utf-8",
+            )
+            r_rev_sd = reconcile_csv(p_rev_sd)
+            self.assertEqual(r_rev_sd.status, "PASS")
+            self.assertEqual(r_rev_sd.order_detected, "desc")
+
+            # 5. Multi-account OFX must connect final <ACCTBAL> to each account's <LEDGERBAL>
+            bad_multi = (
+                "<OFX>"
+                "<STMTRS><CURDEF>USD<STMTTRN><DTPOSTED>20260101<TRNAMT>10<ACCTBAL>999</STMTTRN>"
+                "<LEDGERBAL><BALAMT>110</LEDGERBAL></STMTRS>"
+                "<STMTRS><CURDEF>USD<STMTTRN><DTPOSTED>20260101<TRNAMT>20<ACCTBAL>888</STMTTRN>"
+                "<LEDGERBAL><BALAMT>220</LEDGERBAL></STMTRS>"
+                "</OFX>"
+            )
+            r_bm = reconcile_ofx_document(parse_ofx_text(bad_multi), opening="300")
+            self.assertEqual(r_bm.status, "MISMATCH")
+            self.assertEqual(r_bm.running_balance_checked, 2)
+
+            # 6. CSV with mixed Currency column or mixed currency symbols must return UNVERIFIABLE
+            p_cur_col = td_path / "cur_col.csv"
+            p_cur_col.write_text(
+                "Date,Amount,Balance,Currency\n"
+                "2026-01-01,1,1,USD\n"
+                "2026-01-02,1,2,EUR\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(reconcile_csv(p_cur_col, opening="0").status, "UNVERIFIABLE")
+
+            p_cur_sym = td_path / "cur_sym.csv"
+            p_cur_sym.write_text(
+                "Date,Amount,Balance\n"
+                "2026-01-01,$1,$1\n"
+                "2026-01-02,€1,€2\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(reconcile_csv(p_cur_sym, opening="0").status, "UNVERIFIABLE")
+
+            # 7. Adjacent scrambled same-date blocks resolve cleanly
+            p_adj = td_path / "adj_blocks.csv"
+            p_adj.write_text(
+                "Date,Amount,Balance\n"
+                "2026-01-01,2,3\n"
+                "2026-01-01,1,1\n"
+                "2026-01-02,4,10\n"
+                "2026-01-02,3,6\n",
+                encoding="utf-8",
+            )
+            r_adj = reconcile_csv(p_adj, opening="0", closing="10")
+            self.assertEqual(r_adj.status, "PASS")
+            self.assertEqual(len(r_adj.same_date_reorders), 2)
+
+            # 8. Zero-valued Opening/Closing anchor rows are allowed
+            p_zero_anchor = td_path / "zero_anchor.csv"
+            p_zero_anchor.write_text(
+                "Date,Description,Amount,Balance\n"
+                "2026-01-01,Opening Balance,0,100\n"
+                "2026-01-02,Purchase,-10,90\n"
+                "2026-01-31,Closing Balance,0,90\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(reconcile_csv(p_zero_anchor).status, "PASS")
+
+            # 9. Self-closing <ACCTBAL/> and duplicate <TRNAMT> fail reconciliation
+            for snippet in (
+                "<OFX><STMTRS><STMTTRN><DTPOSTED>20260101<TRNAMT>1<ACCTBAL/></STMTTRN><LEDGERBAL><BALAMT>1</LEDGERBAL></STMTRS></OFX>",
+                "<OFX><STMTRS><STMTTRN><DTPOSTED>20260101<TRNAMT>1<TRNAMT>999</STMTTRN><LEDGERBAL><BALAMT>1</LEDGERBAL></STMTRS></OFX>",
+                "<OFX><STMTRS><CURDEF>EUR<STMTTRN><DTPOSTED>20260101<TRNAMT>1,234</STMTTRN><LEDGERBAL><BALAMT>1,234</LEDGERBAL></STMTRS></OFX>",
+            ):
+                self.assertEqual(reconcile_ofx_document(parse_ofx_text(snippet), opening="0").status, "MISMATCH")
+
+            # 10. Invalid anchor dates, 2025-02-29Z, and invalid ISO timestamps fail
+            for csv_body in (
+                "Date,Description,Amount,Balance\n2025-02-29,Opening Balance,,0\n2026-01-01,A,1,1\n",
+                "Date,Description,Amount,Balance\n2025-02-29Z,A,1,1\n",
+                "Date,Description,Amount,Balance\n2026-01-01T99:99,A,1,1\n",
+            ):
+                p_bad_dt = td_path / "bad_dt_case.csv"
+                p_bad_dt.write_text(csv_body, encoding="utf-8")
+                self.assertEqual(reconcile_csv(p_bad_dt, opening="0").status, "MISMATCH")
+
+            # 11. Yearless UK/EU DMY dates (15/01, 20/01) pass cleanly
+            p_uk_yl = td_path / "uk_yl.csv"
+            p_uk_yl.write_text(
+                "Date,Description,Amount,Balance\n"
+                "01/01,Opening Balance,,100.00\n"
+                "15/01,COFFEE,-5.00,95.00\n"
+                "20/01,LUNCH,-10.00,85.00\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(reconcile_csv(p_uk_yl).status, "PASS")
+
+            # 12. Contradictory Amount vs Debit fails; blank/dash Amount falls back to Debit cleanly
+            p_conflict = td_path / "conflict_cols.csv"
+            p_conflict.write_text(
+                "Date,Amount,Debit,Credit,Balance\n2026-01-01,10,10,,110\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(reconcile_csv(p_conflict, opening="100").status, "MISMATCH")
+
+            p_dash_fallback = td_path / "dash_fallback.csv"
+            p_dash_fallback.write_text(
+                "Date,Description,Amount,Debit,Credit,Balance\n"
+                "2026-01-01,Opening Balance,,,,100.00\n"
+                "2026-01-02,Cafe,-,50.00,,50.00\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(reconcile_csv(p_dash_fallback).status, "PASS")
+
+            # 13. Quoted comma in semicolon CSV header + leading blank lines + physical line number
+            p_quoted_semi = td_path / "quoted_semi.csv"
+            p_quoted_semi.write_text(
+                '\n\nDate;"Description, memo";Amount;Balance\n2026-01-01;x;1;1\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(reconcile_csv(p_quoted_semi, opening="0").status, "PASS")
+
+            p_multiline = td_path / "multiline.csv"
+            p_multiline.write_text(
+                'Date,Description,Amount,Balance\n'
+                '2026-01-01,"a\nb",1,1\n'
+                '2026-01-02,c,1,3\n',
+                encoding="utf-8",
+            )
+            r_ml = reconcile_csv(p_multiline, opening="0")
+            self.assertEqual(r_ml.status, "MISMATCH")
+            self.assertEqual(r_ml.running_balance_mismatches[0].row_number, 4)
+
+            # 14. Strict --opening / --closing rejects empty or N/A placeholder
+            with self.assertRaises(ValueError):
+                reconcile_csv(p_quoted_semi, opening="N/A")
+            with self.assertRaises(ValueError):
+                reconcile_csv(p_quoted_semi, closing="")
+
+            # 15. OFX <ORIGCURRENCY> on USD credit card passes cleanly
+            orig_cur = (
+                "<OFX><CCSTMTRS><CURDEF>USD<BANKTRANLIST>"
+                "<STMTTRN><DTPOSTED>20260101<TRNAMT>-50.00<FITID>1<NAME>PARIS HOTEL"
+                "<ORIGCURRENCY><CURRATE>1.08<CURSYM>EUR</ORIGCURRENCY></STMTTRN>"
+                "</BANKTRANLIST><LEDGERBAL><BALAMT>-50.00</LEDGERBAL></CCSTMTRS></OFX>"
+            )
+            self.assertEqual(reconcile_ofx_document(parse_ofx_text(orig_cur), opening="0").status, "PASS")
 
 
 class TestCliExitCodesAndJson(unittest.TestCase):
