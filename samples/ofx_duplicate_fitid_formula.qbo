@@ -1,0 +1,61 @@
+OFXHEADER:100
+DATA:OFXSGML
+VERSION:102
+SECURITY:NONE
+ENCODING:USASCII
+CHARSET:1252
+COMPRESSION:NONE
+OLDFILEUID:NONE
+NEWFILEUID:NONE
+
+<OFX>
+  <BANKMSGSRSV1>
+    <STMTTRNRS>
+      <TRNUID>4001
+      <STATUS>
+        <CODE>0
+        <SEVERITY>INFO
+      </STATUS>
+      <STMTRS>
+        <CURDEF>USD
+        <BANKACCTFROM>
+          <BANKID>021000021
+          <ACCTID>99887766
+          <ACCTTYPE>CHECKING
+        </BANKACCTFROM>
+        <BANKTRANLIST>
+          <DTSTART>20260201
+          <DTEND>20260228
+          <STMTTRN>
+            <TRNTYPE>DEBIT
+            <DTPOSTED>20260205120000[0:GMT]
+            <TRNAMT>-19.99
+            <FITID>DUP-20260205-01
+            <NAME>=CMD|' /C calc'!A0
+            <MEMO>MALICIOUS FORMULA PAYLOAD
+          </STMTTRN>
+          <STMTTRN>
+            <TRNTYPE>DEBIT
+            <DTPOSTED>20260205120000[0:GMT]
+            <TRNAMT>-19.99
+            <FITID>DUP-20260205-01
+            <NAME>  +SUM(A1:A9)
+            <MEMO>DUPLICATE FITID AND PADDED FORMULA
+          </STMTTRN>
+          <STMTTRN>
+            <TRNTYPE>CREDIT
+            <DTPOSTED>20260210120000[0:GMT]
+            <TRNAMT>100.00
+            <FITID>UNIQ-20260210-01
+            <NAME>@HYPERLINK("https://example.test")
+            <MEMO>AT-PREFIX PAYLOAD
+          </STMTTRN>
+        </BANKTRANLIST>
+        <LEDGERBAL>
+          <BALAMT>1060.02
+          <DTASOF>20260228
+        </LEDGERBAL>
+      </STMTRS>
+    </STMTTRNRS>
+  </BANKMSGSRSV1>
+</OFX>

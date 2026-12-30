@@ -4,26 +4,67 @@ on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
 
 jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.9", "3.11", "3.13"]
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Run unit tests
+
+      - name: Run full unit, fuzzing, and ReDoS test suite
         run: python3 -m unittest discover -v
-      - name: CLI smoke checks
+
+      - name: CLI end-to-end smoke checks (reconcile.py & ofx2csv.py)
         run: |
+          set -euo pipefail
+          # Exit 0: clean verified CSV
           python3 reconcile.py samples/us_checking_verified.csv
-          python3 reconcile.py samples/india_lakh_hdfc_style.csv
-          python3 reconcile.py samples/eu_decimal_comma.csv --check-csv-safety
-          ! python3 reconcile.py samples/us_checking_penny_trap.csv
-          ! python3 reconcile.py samples/sign_flip_trap.csv
-          python3 ofx2csv.py samples/sample_us_checking.qfx --json
-          python3 ofx2csv.py samples/sample_multi_account_eu_fidelity.ofx
+          # Exit 0: same-date out-of-order Hamiltonian verification
+          python3 reconcile.py samples/same_date_out_of_order.csv
+          # Exit 1: $0.01 penny trap caught
+          set +e
+          python3 reconcile.py samples/us_checking_penny_trap.csv
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          # Exit 1: cross-year date rollback caught
+          set +e
+          python3 reconcile.py samples/cross_year_rollback_trap.csv
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          # Exit 2: OFX without --opening is UNVERIFIABLE (not silent PASS)
+          set +e
+          python3 reconcile.py samples/us_checking_ofx_v1.qfx
+          rc=$?
+          set -e
+          test "$rc" -eq 2
+          # Exit 0: OFX with exact --opening verifies cleanly
+          python3 reconcile.py samples/us_checking_ofx_v1.qfx --opening 5000.00
+          # ofx2csv presets + OWASP neutralization + --reconcile linkage
+          python3 ofx2csv.py samples/us_checking_ofx_v1.qfx --preset quickbooks --reconcile --opening 5000.00 > /tmp/out_qbo.csv
+          python3 ofx2csv.py samples/eu_checking_ofx_v2.ofx --preset xero > /tmp/out_xero.csv
+          python3 ofx2csv.py samples/ofx_duplicate_fitid_formula.qbo --preset standard > /tmp/out_safe.csv
+          grep -q "'=CMD" /tmp/out_safe.csv
+
+      - name: Verify zero-dependency package installation & console_scripts
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-deps .
+          cd /tmp
+          bank-reconcile --help > /dev/null
+          ofx2csv --help > /dev/null
+          bank-reconcile "$GITHUB_WORKSPACE/samples/us_checking_verified.csv" --json > /dev/null
+          ofx2csv "$GITHUB_WORKSPACE/samples/us_credit_card_ofx_v1.ofx" --preset quickbooks > /dev/null

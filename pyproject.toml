@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bank-statement-reconciler"
+version = "0.2.0"
+description = "Zero-dependency Python CLI for integer-cent bank statement double-entry reconciliation and local QFX/OFX/QBO to OWASP-safe CSV conversion."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [
+    { name = "ParroLab", email = "parrosun@gmail.com" },
+]
+keywords = [
+    "accounting",
+    "bank-statement",
+    "reconciliation",
+    "double-entry",
+    "ofx",
+    "qfx",
+    "qbo",
+    "csv",
+    "quickbooks",
+    "xero",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business :: Financial :: Accounting",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/parrolab/pdfbank2excel.com"
+Repository = "https://github.com/parrolab/pdfbank2excel.com"
+Issues = "https://github.com/parrolab/pdfbank2excel.com/issues"
+
+[project.scripts]
+bank-reconcile = "reconcile:main"
+ofx2csv = "ofx2csv:main"
+
+[tool.setuptools]
+py-modules = ["reconcile", "ofx2csv"]

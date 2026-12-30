@@ -1,122 +1,176 @@
-# Bank Statement Reconciler & Local QFX/OFX to CSV Toolkit
+# Bank Statement Reconciler & Local OFX/QFX/QBO to CSV CLI
 
 [![CI](https://github.com/parrolab/pdfbank2excel.com/actions/workflows/ci.yml/badge.svg)](https://github.com/parrolab/pdfbank2excel.com/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-brightgreen.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey.svg)](LICENSE)
 
-Zero-dependency Python CLI tools and reproducible test fixtures for:
-1. **Integer-cent double-entry reconciliation (`reconcile.py`)** — catching dropped rows, flipped debit/credit signs, and `$0.01` penny traps in converted bank statement CSVs before bad numbers enter QuickBooks, Xero, Wave, or tax workbooks.
-2. **Local QFX / OFX / QBO to formula-safe CSV conversion (`ofx2csv.py`)** — converting Quicken `.qfx`, bank `.ofx`, and QuickBooks `.qbo` downloads (SGML 1.x & XML 2.x, CDATA, 4-decimal brokerage amounts, European comma decimals, multi-account files) with OWASP spreadsheet formula neutralization.
+Two **zero-dependency Python 3.9+ CLIs** (stdlib only — no `pandas`, `lxml`, or `ofxparse`) built to catch silent OCR/LLM financial extraction errors and safely convert bank feeds before data enters QuickBooks, Xero, or tax workbooks:
 
-> **Browser-based online version (zero upload for text/password PDFs & QFX/OFX/QBO):** [PDFBank2Excel](https://pdfbank2excel.com/) · [QFX/OFX/QBO to CSV & Excel](https://pdfbank2excel.com/qfx-to-csv) · [Methodology & Benchmarks](https://pdfbank2excel.com/methodology)
+1. **`reconcile.py` (`bank-reconcile`)** — Deterministic integer-cent double-entry verifier for **CSV, QFX, OFX (v1 SGML & v2 XML), and QBO** exports. Catches `$0.01` balance fudging, dropped rows, sign flips, cross-year date rollbacks, invalid calendar dates, summary-row pollution, and unescaped CSV formulas.
+2. **`ofx2csv.py` (`ofx2csv`)** — Local **QFX / OFX v1 SGML / OFX v2 XML / QBO → OWASP formula-safe CSV** converter with QuickBooks & Xero presets, duplicate `<FITID>` detection, and built-in `--reconcile` linkage.
 
-> **Why this exists:** Generic OCR and AI PDF converters often return clean-looking spreadsheets that silently drop one row at a page break, misread a decimal comma, or flip a withdrawal into a deposit. Instead of trusting advertised accuracy percentages, run every converted ledger through deterministic integer-cent math.
+---
 
-## Two Mathematical Invariants Checked
+## 10-Second Quickstart
 
-All arithmetic runs strictly in **integer cents** (never IEEE-754 floating point):
-
-1. **Statement-Level Equation (Invariant A)**
-   ```text
-   opening_cents + sum(signed_amount_cents) === closing_cents
-   ```
-2. **Row-by-Row Running Balance Chain (Invariant B)**
-   ```text
-   prev_balance_cents + row_amount_cents === row_balance_cents   (for every row i)
-   ```
-
-Plus optional **OWASP CSV Formula-Injection inspection** (`--check-csv-safety`) to flag unescaped text memos starting with `=`, `+`, `-`, or `@` that trigger `#NAME?` errors or spreadsheet formula execution in Microsoft Excel.
-
-## Quickstart (Zero Dependencies, Python 3.9+)
+Run directly as standalone scripts (no install needed):
 
 ```bash
-# 1. Verify a clean US checking statement (PASS, exit code 0)
+# 1. Verify a clean statement CSV (exit 0 = PASS)
 python3 reconcile.py samples/us_checking_verified.csv
 
-# 2. Catch an intentional $0.01 OCR penny trap (MISMATCH, exit code 1)
+# 2. Catch an intentional $0.01 OCR penny trap (exit 1 = MISMATCH)
 python3 reconcile.py samples/us_checking_penny_trap.csv
 
-# 3. Catch a flipped debit/credit sign on a rent payment (MISMATCH, exit code 1)
-python3 reconcile.py samples/sign_flip_trap.csv
+# 3. Verify same-date out-of-order rows without altering any numbers (exit 0 = PASS)
+python3 reconcile.py samples/same_date_out_of_order.csv
 
-# 4. Verify Indian Lakh/Crore (12,34,567.89) & DR/CR formatting (PASS)
-python3 reconcile.py samples/india_lakh_hdfc_style.csv
+# 4. Catch a cross-year Dec->Jan date rollback & invalid Feb 29 date (exit 1 = MISMATCH)
+python3 reconcile.py samples/cross_year_rollback_trap.csv
 
-# 5. Verify European decimal commas (1.234,56) + OWASP CSV formula audit
-python3 reconcile.py samples/eu_decimal_comma.csv --check-csv-safety
+# 5. Convert OFX v1 SGML (.qfx) to QuickBooks 3-col CSV + reconcile in one pass
+python3 ofx2csv.py samples/us_checking_ofx_v1.qfx --preset quickbooks --reconcile --opening 5000.00
 
-# 6. Machine-readable JSON output for CI pipelines
-python3 reconcile.py samples/us_checking_penny_trap.csv --json
+# 6. Convert QBO with malicious formula payloads (OWASP-neutralized by default)
+python3 ofx2csv.py samples/ofx_duplicate_fitid_formula.qbo --preset standard
+```
 
-# 7. Run the full reproducible unit test suite
+Or install cleanly with `pipx`, `uvx`, or `pip` (0 third-party dependencies):
+
+```bash
+pipx install git+https://github.com/parrolab/pdfbank2excel.com.git
+# or: pip install .
+
+bank-reconcile samples/us_checking_verified.csv --json
+ofx2csv samples/eu_checking_ofx_v2.ofx --preset xero -o xero_import.csv
+```
+
+### Real Terminal Output
+
+```text
+$ python3 reconcile.py samples/us_checking_penny_trap.csv
+File:   samples/us_checking_penny_trap.csv (CSV)
+Status: MISMATCH
+Rows:   4 | Order: asc | Running-balance transitions checked: 4
+Ledger: Opening 5,000.00 | Credits +4,090.25 | Debits -1,578.44
+Close:  Computed 7,511.81 | Printed 7,511.80 | Diff -0.01
+
+Flagged Running-Balance Mismatches:
+  Line 5 (2026-01-07 | WHOLE FOODS MARKET #104 (OCR misread .45 as .44)): expected 6,671.56, printed 6,671.55 (diff -0.01) [penny_trap]
+```
+
+```text
+$ python3 reconcile.py samples/same_date_out_of_order.csv
+File:   samples/same_date_out_of_order.csv (CSV)
+Status: PASS ($0.00 discrepancy)
+Rows:   4 | Order: asc | Running-balance transitions checked: 4
+Ledger: Opening 1,000.00 | Credits +200.00 | Debits -100.00
+Close:  Computed 1,100.00 | Printed 1,100.00 | Diff 0.00
+
+Same-Date Hamiltonian Reordering Verified (zero numbers modified):
+  Date 2026-01-15: printed lines [3, 4, 5] -> chained as [4, 5, 3]
+```
+
+```text
+$ python3 ofx2csv.py samples/ofx_duplicate_fitid_formula.qbo --preset standard
+Date,Type,Description,Amount,FITID,CheckNum,Account,Currency
+2026-02-05,DEBIT,'=CMD|' /C calc'!A0 - MALICIOUS FORMULA PAYLOAD,-19.99,DUP-20260205-01,,99887766,USD
+2026-02-05,DEBIT,'+SUM(A1:A9) - DUPLICATE FITID AND PADDED FORMULA,-19.99,DUP-20260205-01,,99887766,USD
+2026-02-10,CREDIT,'@HYPERLINK("https://example.test") - AT-PREFIX PAYLOAD,100.00,UNIQ-20260210-01,,99887766,USD
+Warning: Account 99887766: duplicate FITID(s) detected: DUP-20260205-01
+```
+
+---
+
+## 5 Silent Failure Modes Caught by `reconcile.py`
+
+LLM and OCR PDF converters frequently return clean-looking spreadsheets that fail silently. `reconcile.py` checks five concrete failure classes and returns CI-friendly exit codes (`0 = PASS`, `1 = MISMATCH/FAIL`, `2 = UNVERIFIABLE/INPUT_ERROR`):
+
+| # | Silent Failure Mode | How Converters Fail | Deterministic Check | Fixture |
+| :-: | :--- | :--- | :--- | :--- |
+| 1 | **`$0.01` Balance Fudging & Equation Breaks** | OCR misreads `.45` as `.44`, or an LLM quietly adjusts a number so totals "look close" | Exact integer-cent invariant: `opening + credits - debits == closing` (0-cent tolerance) | `samples/us_checking_penny_trap.csv` |
+| 2 | **Dropped Rows & Cross-Page Chain Breaks** | A transaction at a page boundary disappears while the printed running balance jumps | Row-by-row chain check: `prev_balance + signed_amount == printed_balance` with exact line number | `samples/us_checking_penny_trap.csv` |
+| 3 | **Same-Date Print Order Scramble** | Bank SQL exports print same-day rows out of balance-chain order, causing false-positive alarms | Zero-tamper integer-cent Hamiltonian permutation search on contiguous same-date blocks (`2 <= k <= 8`) | `samples/same_date_out_of_order.csv` |
+| 4 | **Cross-Year Rollbacks & Illegal Dates** | `Dec 29 -> Jan 03` both stamped `2025` (wrong tax year) or OCR emits `2025-02-29` | Calendar validation via `datetime.date` + same-year `Nov/Dec -> Jan/Feb` rollback detection | `samples/cross_year_rollback_trap.csv` |
+| 5 | **Sign Flips & Summary-Row Pollution** | Withdrawal exported as positive credit (`diff == -2 * amount`), or `Total Debits` parsed as a row | Exact `2x` sign-flip diagnostic + summary/subtotal pattern detector (avoiding merchant false positives) | `samples/sign_flip_trap.csv`, `samples/summary_row_pollution_trap.csv` |
+
+Plus optional **OWASP CSV formula-injection auditing** (`--check-csv-safety` / `--fail-on-formula`) covering leading `=`, `+`, `-`, `@`, `\t`, `\r`, `\n`, leading whitespace/NBSP/zero-width padding, and embedded multiline formulas in quoted CSV fields.
+
+---
+
+## 5 Engineering Design Decisions
+
+### 1. Integer Cents & `Decimal`, Never IEEE-754 Float
+`0.1 + 0.2 != 0.3` breaks strict zero-tolerance reconciliation on multi-page statements. `reconcile.py` parses US (`$1,234.56`), accounting parens (`(45.00)`), Indian Lakh/Crore (`12,34,567.89`, `DR`/`CR`), European decimal comma (`1.234,56`), and space-thousands (`1 234,56 CZK`) directly into Python arbitrary-precision `int` cents. Trailing exact zeros (e.g. brokerage OFX `-00000000001500.0000`) are preserved losslessly; non-zero sub-cent digits are explicitly rejected/flagged rather than silently rounded away.
+
+### 2. Zero-Tamper Same-Date Hamiltonian Verification (Bounded for DoS Safety)
+Real bank statements frequently print multiple same-day transactions in arbitrary database order even though the printed running balances follow an exact chronological sequence. Instead of ignoring running-balance checks or mutating printed numbers, `reconcile.py` searches contiguous same-date blocks for a permutation where **every** row satisfies `cur_bal + amount == printed_balance` and the exit balance matches the next row / closing balance. To prevent combinatorial DoS (`k!`), search is strictly capped at `k <= 8` and `5,000` DFS steps with immediate branch pruning — a `$0.01` penny trap can never pass because no permutation changes the integer sum.
+
+### 3. Linear O(N) OFX v1 SGML + v2 XML Scanner (No Backtracking Regexes)
+Real-world bank OFX/QFX/QBO files mix unclosed OFX 1.02 SGML leaf tags (`<NAME>ACME &amp; CO\n<MEMO>...`), minified single-line empty tags (`<NAME></NAME>`), `CHARSET:1252` byte streams, CDATA blocks containing literal `<` and `&`, nested `<CURRENCY>` / `<BANKACCTTO>` subtrees inside `<STMTTRN>`, European decimal commas (`-200,00`), and multi-account `<STMTRS>` / `<CCSTMTRS>` / `<INVSTMTRS>` sections. `ofx2csv.py` uses a single disjoint-prefix token scanner (`O(N)` time, zero catastrophic backtracking) so even 20,000-character malformed payloads finish in milliseconds.
+
+### 4. Column-Wide Date Order Inference & Cross-Year Rollback Detection
+Statements arrive in ISO (`2026-01-07`), US (`01/07/2026`), UK/India (`07/01/2026`), and European dot (`07.01.2026`) formats. `reconcile.py` infers column-level `DMY` vs `MDY` across all rows before validating calendar dates (preventing false alarms on `31/03/2026`), verifies reverse-chronological ledgers cleanly when the reversed balance chain holds with `$0.00` diff, and explicitly flags `Dec -> Jan` same-year rollbacks that silently dump January transactions into the prior tax year.
+
+### 5. OWASP CSV Formula Injection Defense Without Breaking Numeric Columns
+Neutralizing spreadsheet formula injection naively breaks negative numbers (`-42.50` becomes `'-42.50`, turning amounts into text in Excel/QuickBooks). `ofx2csv.py` applies formula neutralization **strictly to text columns** (`Description`, `FITID`, `Account`, `Reference`, etc.) — catching leading `=`, `+`, `-`, `@`, control characters, whitespace/NBSP/zero-width padded prefixes (`"  =CMD..."`), and multiline breakouts (`"Safe\n=SUM(A1)"`) — while keeping every numeric `Amount` and `Balance` column strictly numeric. Use `--raw-unsafe` only when comparing raw vs. sanitized output.
+
+---
+
+## CLI Reference
+
+### `reconcile.py` / `bank-reconcile`
+
+```bash
+python3 reconcile.py <file.{csv,ofx,qfx,qbo}> [options]
+```
+
+| Flag | Description |
+| :--- | :--- |
+| `--format {auto,csv,ofx,qfx,qbo}` | Input format (default: `auto` via extension + content sniffing) |
+| `--opening <amount>` | Explicit opening balance (required to close the statement equation on OFX/QFX/QBO files) |
+| `--closing <amount>` | Explicit closing balance override |
+| `--check-csv-safety` | Report OWASP CSV formula-injection warnings in text columns |
+| `--fail-on-formula` | Exit with code `1` if any formula-injection warnings are found |
+| `--json` | Emit machine-readable JSON report |
+
+### `ofx2csv.py` / `ofx2csv`
+
+```bash
+python3 ofx2csv.py <file.{ofx,qfx,qbo}> [options]
+```
+
+| Flag | Description |
+| :--- | :--- |
+| `-o, --output <path>` | Write CSV to file (default: stdout) |
+| `--preset {standard,quickbooks,xero}` | Column schema: `standard` (full audit), `quickbooks` (3-col `MM/DD/YYYY`), `xero` (`*Date,*Amount,Description,Reference`) |
+| `--raw-unsafe` | Disable OWASP formula neutralization (testing/comparison only) |
+| `--bom` | Prepend UTF-8 BOM for Excel on Windows |
+| `--reconcile` | Run integer-cent reconciliation check alongside conversion |
+| `--opening <amount>` | Opening balance for `--reconcile` |
+| `--json-summary` | Output account metadata, duplicate FITIDs, warnings, and reconciliation summary as JSON |
+
+---
+
+## Benchmarks, Methodology & Verification Suite
+
+Run the full zero-dependency test suite (unit tests + 1,000 seeded adversarial fuzz cases + 20,000-char ReDoS torture tests + Hamiltonian DoS guard):
+
+```bash
 python3 -m unittest discover -v
 ```
 
-## Local QFX / OFX / QBO to Formula-Safe CSV (`ofx2csv.py`)
+See **[BENCHMARK.md](BENCHMARK.md)** for full methodology and empirical measurements across wild digital PDFs, multi-page scanned statements, and 2,000-case adversarial mutation benchmarks.
 
-Convert Quicken `.qfx`, bank `.ofx`, or QuickBooks `.qbo` downloads locally without desktop software or cloud uploads — handles SGML 1.x unclosed tags, XML 2.x `<![CDATA[...]]>`, numeric XML entities (`&#39;`), 4-decimal brokerage amounts (`-00000000001500.0000`), European decimal commas (`-200,50`), and multi-account files:
+## Scope & Honest Limitations
 
-```bash
-# Convert a Quicken SGML .qfx statement to OWASP formula-safe UTF-8 BOM CSV
-python3 ofx2csv.py samples/sample_us_checking.qfx -o checking.csv
+- **Arithmetic consistency != semantic OCR perfection**: If an upstream OCR tool corrupts a merchant name without altering any number, or drops two equal-and-opposite transactions between balance checkpoints, math reconciliation alone cannot detect it.
+- **OFX files lack opening balances**: By specification, OFX/QFX/QBO files carry `<LEDGERBAL>` (closing balance) and `<STMTTRN>` rows, not an opening balance. Without `--opening` (or per-row `<ACCTBAL>`), `reconcile.py` honestly returns `UNVERIFIABLE` (exit code `2`) rather than faking a `PASS`.
+- **Two-decimal integer-cent mode**: Designed for 2-decimal currencies (`USD`, `EUR`, `GBP`, `CAD`, `AUD`, `INR`, etc.), not 3-decimal currencies such as `KWD` or `BHD`.
 
-# Convert a multi-account XML .ofx file (4-decimal USD brokerage + EUR comma decimal)
-python3 ofx2csv.py samples/sample_multi_account_eu_fidelity.ofx --json
-```
+---
 
-Prefer a zero-install browser tool (with native `.xlsx` export and QuickBooks/Xero presets)? Use [PDFBank2Excel QFX/OFX/QBO to CSV & Excel](https://pdfbank2excel.com/qfx-to-csv) — runs 100% locally in your browser with zero file uploads.
+## License & Companion Project
 
-### Example Output (`$0.01` Penny Trap Detected)
-
-```text
-File: samples/us_checking_penny_trap.csv
-Status: MISMATCH
-Transactions: 4 | Running-balance transitions checked: 4
-Opening: 5,000.00 | Credits: +4,090.25 | Debits: -1,578.44
-Computed Closing: 7,511.81 | Printed Closing: 7,511.80 | Diff: -0.01
-
-Flagged Running-Balance Mismatches:
-  Line 5 (2026-01-07 | WHOLE FOODS MARKET #104 (OCR misread .45 as .44)): expected 6,671.56, printed 6,671.55 (diff -0.01)
-```
-
-## Supported Number Formats
-
-| Regional Convention | Example Input | Parsed Integer Cents |
-| :--- | :--- | ---: |
-| US / UK standard | `$1,234.56`, `-89.99`, `(45.00)` | `123456`, `-8999`, `-4500` |
-| Indian Lakh / Crore + `DR`/`CR` | `12,34,567.89`, `1,25,000.00 DR` | `123456789`, `-12500000` |
-| European decimal commas | `EUR 2.500,00`, `-84,56` | `250000`, `-8456` |
-
-## Reproducible Sample Fixtures Included (`samples/`)
-
-| File | Purpose | Expected Verdict |
-| :--- | :--- | :--- |
-| `samples/us_checking_verified.csv` | Clean 6-row US checking export | `PASS` (`$0.00` diff) |
-| `samples/us_checking_penny_trap.csv` | Injected `$0.01` OCR digit error on line 5 | `MISMATCH` (`-0.01` on line 5) |
-| `samples/sign_flip_trap.csv` | Injected debit-to-credit sign reversal on line 4 | `MISMATCH` (`-2,400.00` on line 4) |
-| `samples/india_lakh_hdfc_style.csv` | Indian Lakh/Crore grouping + `DR`/`CR` suffixes | `PASS` (`$0.00` diff) |
-| `samples/eu_decimal_comma.csv` | European `1.234,56` format + `=` / `-` memo prefixes | `PASS` + 2 OWASP CSV warnings |
-| `samples/sample-us-checking-verified.pdf` | Synthetic digital PDF statement for converter testing | Reconciles to `$0.00` |
-| `samples/sample-us-checking-mismatch.pdf` | Synthetic digital PDF with intentional arithmetic mismatch | Must flag mismatch (never fudge) |
-| `samples/sample_us_checking.qfx` | SGML 1.x Quicken `.qfx` with CDATA, `&#39;`, prefix memo & formula-injection test | 3 rows, OWASP-safe CSV |
-| `samples/sample_multi_account_eu_fidelity.ofx` | Multi-account XML 2.x `.ofx` (4-decimal brokerage + EUR comma decimal) | 3 rows across 2 accounts |
-
-## Comparison: Local & Reconciled Bank Statement Converters (2026)
-
-If you need to convert raw bank statement PDFs (including password-protected or scanned statements) into Excel/CSV/QBO before or alongside running this verifier:
-
-| Tool | Processing Model | Math Verification | Export Formats | Pricing / Limits (Dec 2026) | Best Fit / Honest Caveats |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **[PDFBank2Excel](https://pdfbank2excel.com/)** | Local browser (`pdf.js`, zero upload for text & password PDFs); opt-in zero-storage AI Vision for scans | Built-in integer-cent Opening/Closing + row-by-row running balance audit ([methodology](https://pdfbank2excel.com/methodology)) | `.xlsx` (2 sheets), OWASP-safe `.csv`, `.qbo`, `.ofx` | Free unlimited local text/password PDFs (no account, up to 50 MB) + 5 AI scan pages/day; `$10` one-time 200-page Tax Pack | Best for privacy-first tax batches, Indian Lakh/EU formats & [password-protected PDFs](https://pdfbank2excel.com/password-protected-bank-statement-to-excel). Not for Plaid bank sync or auto GL categorization. |
-| **Tabula** (Open Source) | 100% local desktop (Java) | None (manual audit required) | `.csv` | Free (MIT) | Great for manual table selection on digital PDFs; no OCR for scanned PDFs and no `.qbo`/`.ofx` export. |
-| **ProperSoft ProperConvert** | 100% local desktop app (Windows / Mac) | Transaction review & total reconciliation | `.xlsx`, `.csv`, `.qbo`, `.qfx`, `.ofx`, `.qif`, `.iif` | `$24.99/mo` or `$199.99/yr` | Best if compliance policy requires an installed desktop binary with offline OCR. |
-| **DocuClipper** | Cloud SaaS | Statement balance reconciliation | `.xlsx`, `.csv`, `.qbo`, QBO/Xero sync | Starts ~`$30/mo` | Best for accounting firms needing GL expense categorization and invoice OCR; see [2026 comparison](https://pdfbank2excel.com/docuclipper-alternative). |
-
-## Honest Scope & Limitations of This Verifier
-
-- **Reconciliation proves arithmetic consistency, not semantic correctness**: if a converter misreads a merchant description without changing any number, or drops two equal-and-opposite transactions that cancel out between balance checkpoints, arithmetic reconciliation alone cannot detect it.
-- **Unanchored statements**: when a CSV has neither an Opening Balance row nor `--opening`, Invariant B still checks rows 2..N against running balances, while Row 1 must be spot-checked manually against the source PDF.
-- **Sub-cent precision**: strictly operates in 2-decimal integer cents (not 3-decimal currencies such as KWD/BHD).
-
-## Maintainer & License
-
-MIT Licensed. Maintained alongside [PDFBank2Excel](https://pdfbank2excel.com/) ([Reconciliation Methodology & Benchmarks](https://pdfbank2excel.com/methodology)) so accountants, developers, and independent reviewers can verify any converter's CSV output locally without uploading financial data.
+MIT License. Companion open-source verifier for [pdfbank2excel.com](https://pdfbank2excel.com/).

@@ -1,0 +1,79 @@
+OFXHEADER:100
+DATA:OFXSGML
+VERSION:102
+SECURITY:NONE
+ENCODING:USASCII
+CHARSET:1252
+COMPRESSION:NONE
+OLDFILEUID:NONE
+NEWFILEUID:NONE
+
+<OFX>
+  <SIGNONMSGSRSV1>
+    <SONRS>
+      <STATUS>
+        <CODE>0
+        <SEVERITY>INFO
+      </STATUS>
+      <DTSERVER>20260131120000[-5:EST]
+      <LANGUAGE>ENG
+    </SONRS>
+  </SIGNONMSGSRSV1>
+  <BANKMSGSRSV1>
+    <STMTTRNRS>
+      <TRNUID>1001
+      <STATUS>
+        <CODE>0
+        <SEVERITY>INFO
+      </STATUS>
+      <STMTRS>
+        <CURDEF>USD
+        <BANKACCTFROM>
+          <BANKID>021000021
+          <ACCTID>000123456789
+          <ACCTTYPE>CHECKING
+        </BANKACCTFROM>
+        <BANKTRANLIST>
+          <DTSTART>20260101000000[-5:EST]
+          <DTEND>20260131235959[-5:EST]
+          <STMTTRN>
+            <TRNTYPE>CREDIT
+            <DTPOSTED>20260102120000[-5:EST]
+            <TRNAMT>3250.00
+            <FITID>202601020001
+            <NAME>ACME PAYROLL &amp; CO
+            <MEMO>DIRECT DEPOSIT
+          </STMTTRN>
+          <STMTTRN>
+            <TRNTYPE>DEBIT
+            <DTPOSTED>20260104120000[-5:EST]
+            <TRNAMT>-1450.00
+            <FITID>202601040001
+            <NAME>OAKWOOD APTS
+            <MEMO>MONTHLY RENT
+          </STMTTRN>
+          <STMTTRN>
+            <TRNTYPE>POS
+            <DTPOSTED>20260107153000[-5:EST]
+            <TRNAMT>-128.45
+            <FITID>202601070001
+            <NAME>WHOLE FOODS MARKET #104
+            <MEMO>CARD 4242
+          </STMTTRN>
+          <STMTTRN>
+            <TRNTYPE>CREDIT
+            <DTPOSTED>20260112090000[-5:EST]
+            <TRNAMT>840.25
+            <FITID>202601120001
+            <NAME>STRIPE PAYOUT
+            <MEMO>SETTLEMENT
+          </STMTTRN>
+        </BANKTRANLIST>
+        <LEDGERBAL>
+          <BALAMT>7511.80
+          <DTASOF>20260131235959[-5:EST]
+        </LEDGERBAL>
+      </STMTRS>
+    </STMTTRNRS>
+  </BANKMSGSRSV1>
+</OFX>

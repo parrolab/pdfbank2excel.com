@@ -1,308 +1,1063 @@
 #!/usr/bin/env python3
-"""Zero-dependency QFX / OFX / QBO to OWASP formula-safe CSV converter.
+"""
+Zero-dependency local QFX / OFX (v1 SGML & v2 XML) / QBO to OWASP-safe CSV converter.
 
-Supports OFX 1.x SGML (unclosed tags) and OFX 2.x XML, bank accounts
-(BANKMSGSRSV1), credit cards (CREDITCARDMSGSRSV1), brokerage cash transfers
-(INVSTMTMSGSRSV1), multi-account files, CDATA, numeric XML entities, 4-decimal
-brokerage amounts (e.g. -00000000001500.0000), and European decimal commas.
-
-Maintained alongside https://pdfbank2excel.com/qfx-to-csv (MIT License).
+Features:
+  - Pure Python 3.9+ stdlib (no ofxparse, lxml, or pandas)
+  - Linear O(N) SGML/XML token scanner (immune to ReDoS; handles unclosed SGML tags,
+    nested <STMTTRN>/<CURRENCY> blocks, CDATA sections, empty tags, and multi-account files)
+  - Encoding-aware decoding (UTF-8, CP1252, ISO-8859-1 / CHARSET headers)
+  - Exact Decimal / integer-cent amount parsing (handles leading zeros, 4dp trailing zeros,
+    European decimal commas) without IEEE-754 floating-point drift
+  - Default OWASP CSV formula-injection neutralization on text columns only
+    (neutralizes leading =, +, -, @, tab, CR/LF, whitespace-padded and multiline prefixes
+    without corrupting numeric amount columns)
+  - Built-in presets: standard, quickbooks (3-col), xero
+  - Duplicate FITID detection, invalid date detection, and optional --reconcile linkage
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import datetime
 import html
 import io
 import json
 import re
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Optional
+
+__all__ = [
+    "OfxAccountStatement",
+    "OfxDocument",
+    "OfxTransaction",
+    "build_csv_rows",
+    "decode_ofx_bytes",
+    "format_decimal_amount",
+    "is_formula_injection_risk",
+    "neutralize_csv_formula",
+    "parse_ofx_amount",
+    "parse_ofx_bytes",
+    "parse_ofx_date",
+    "parse_ofx_file",
+    "parse_ofx_text",
+    "write_csv_from_ofx",
+    "main",
+]
+
+MAX_AMOUNT_LEN = 128
+
+# Linear single-pass O(N) OFX tag/header regexes (no lazy cross-document backtracking).
+_OPEN_TAG_NAME_RE = re.compile(r"^([A-Za-z0-9_.:-]+)(?:\s+[^<>]*)?(/)$|^([A-Za-z0-9_.:-]+)(?:\s+[^<>]*)?$")
+_CLOSE_TAG_NAME_RE = re.compile(r"^([A-Za-z0-9_.:-]+)\s*$")
+_HEADER_KV_RE = re.compile(r"^([A-Za-z0-9_.-]+)\s*:\s*(.*)$")
+_XML_ENCODING_RE = re.compile(rb'<\?xml[^>]*encoding=["\']([A-Za-z0-9._-]+)["\']', re.I)
+_OFX_DATE_RE = re.compile(
+    r"^(\d{4})(\d{2})(\d{2})"
+    r"(?:(\d{2})(\d{2})(?:(\d{2})(?:[.:](\d{1,6}))?)?)?"
+    r"(?:\[[^\]]*\])?$"
+)
+
+# Container tags that wrap child elements rather than holding leaf text values.
+_SECTION_TAGS = frozenset({"STMTRS", "CCSTMTRS", "INVSTMTRS"})
+_ACCT_INFO_TAGS = frozenset({"BANKACCTFROM", "CCACCTFROM", "INVACCTFROM"})
+_IGNORE_SUBTREE_TAGS = frozenset({"BANKACCTTO", "CCACCTTO"})
+_CURRENCY_SUBTREE_TAGS = frozenset({"CURRENCY", "ORIGCURRENCY"})
+_TRN_TERMINATORS = frozenset(
+    {
+        "STMTTRN",
+        "BANKTRANLIST",
+        "INVTRANLIST",
+        "INVBANKTRAN",
+        "LEDGERBAL",
+        "AVAILBAL",
+        "STMTRS",
+        "CCSTMTRS",
+        "INVSTMTRS",
+        "STMTTRNRS",
+        "CCSTMTTRNRS",
+        "INVSTMTTRNRS",
+        "OFX",
+    }
+)
+_CONTAINER_TAGS = frozenset(
+    {
+        "OFX",
+        "SIGNONMSGSRSV1",
+        "SONRS",
+        "STATUS",
+        "FI",
+        "BANKMSGSRSV1",
+        "CREDITCARDMSGSRSV1",
+        "INVSTMTMSGSRSV1",
+        "STMTTRNRS",
+        "CCSTMTTRNRS",
+        "INVSTMTTRNRS",
+        "STMTRS",
+        "CCSTMTRS",
+        "INVSTMTRS",
+        "BANKACCTFROM",
+        "CCACCTFROM",
+        "INVACCTFROM",
+        "BANKACCTTO",
+        "CCACCTTO",
+        "BANKTRANLIST",
+        "INVTRANLIST",
+        "INVBANKTRAN",
+        "STMTTRN",
+        "LEDGERBAL",
+        "AVAILBAL",
+        "CURRENCY",
+        "ORIGCURRENCY",
+    }
+)
+
+# Characters that Excel, LibreOffice Calc, or Google Sheets may interpret as formulas/commands.
+_FORMULA_LEADING_CHARS = ("=", "+", "-", "@", "\t", "\r", "\n")
+_FORMULA_TRIGGER_CHARS = ("=", "+", "-", "@")
+_ZERO_WIDTH_CHARS = "\u200b\u200c\u200d\ufeff"
 
 
-SECTION_RE = re.compile(
-    r"<(STMTRS|CCSTMTRS|INVSTMTRS)>([\s\S]*?)(?:</\1>|(?=<(?:STMTRS|CCSTMTRS|INVSTMTRS)>)|$)",
-    re.IGNORECASE,
-)
-STMTTRN_RE = re.compile(
-    r"<STMTTRN>([\s\S]*?)(?:</STMTTRN>|(?=<STMTTRN>|</BANKTRANLIST>|</INVBANKTRAN>|</INVTRANLIST>|<LEDGERBAL>|$))",
-    re.IGNORECASE,
-)
-LEDGERBAL_RE = re.compile(
-    r"<LEDGERBAL>([\s\S]*?)(?:</LEDGERBAL>|<AVAILBAL>|</STMTRS>|</CCSTMTRS>|$)",
-    re.IGNORECASE,
-)
-CDATA_RE = re.compile(r"<!\[CDATA\[([\s\S]*?)\]\]>", re.IGNORECASE)
-FORMULA_PREFIX_RE = re.compile(r"^[=+\-@\t\r]")
+def is_formula_injection_risk(value: str) -> bool:
+    """
+    Return True if a spreadsheet text cell could trigger OWASP CSV / Excel formula injection.
+
+    Catches:
+      - Direct leading =, +, -, @, tab, CR, LF
+      - Leading whitespace / NBSP / zero-width chars followed by =, +, -, @
+      - Any embedded line after CR/LF starting (after optional whitespace) with =, +, -, @
+    """
+    if not value:
+        return False
+    if value[0] in _FORMULA_LEADING_CHARS:
+        return True
+    stripped = value.lstrip().lstrip(_ZERO_WIDTH_CHARS)
+    if stripped and stripped[0] in _FORMULA_TRIGGER_CHARS:
+        return True
+    if "\n" in value or "\r" in value:
+        for line in value.splitlines()[1:]:
+            ls = line.lstrip().lstrip(_ZERO_WIDTH_CHARS)
+            if ls and ls[0] in _FORMULA_TRIGGER_CHARS:
+                return True
+    return False
+
+
+def neutralize_csv_formula(value: str) -> str:
+    """
+    Neutralize OWASP CSV formula injection on text cells by prefixing a single quote
+    and normalizing dangerous control newlines. Never apply to numeric amount columns.
+    """
+    if not value:
+        return ""
+    # Replace embedded CR/LF in single-line text fields with spaces so a secondary line
+    # cannot break out as a formula in spreadsheet viewers that split lines inside cells.
+    if "\r" in value or "\n" in value:
+        cleaned = " ".join(part.strip() for part in value.splitlines() if part.strip())
+    else:
+        cleaned = value
+    if is_formula_injection_risk(cleaned) or is_formula_injection_risk(value):
+        return f"'{cleaned}"
+    return cleaned
 
 
 @dataclass
 class OfxTransaction:
-    date: str
-    description: str
-    amount_cents: int
-    debit_cents: Optional[int]
-    credit_cents: Optional[int]
+    date: str  # Normalized YYYY-MM-DD (or raw if invalid)
+    raw_date: str
+    date_valid: bool
     trn_type: str
+    amount_decimal: Decimal
+    amount_cents: Optional[int]  # Exact integer cents if <= 2 non-zero decimals; else None
     fitid: str
-    account: str
-    currency: str
+    name: str
+    memo: str
+    description: str
+    check_num: str = ""
+    ref_num: str = ""
+    account_id: str = ""
+    account_type: str = ""
+    currency: str = ""
+    running_balance_cents: Optional[int] = None
+    running_balance_decimal: Optional[Decimal] = None
+    index: int = 0  # 1-based transaction index in file
 
 
 @dataclass
-class OfxParseResult:
-    statement_type: str
-    currency: str
-    bank_id: Optional[str]
-    account_id: Optional[str]
-    closing_cents: Optional[int]
-    account_balances: Dict[str, int]
-    transactions: List[OfxTransaction]
+class OfxAccountStatement:
+    section_type: str  # STMTRS | CCSTMTRS | INVSTMTRS
+    is_credit_card: bool
+    bank_id: str = ""
+    branch_id: str = ""
+    account_id: str = ""
+    account_type: str = ""
+    currency: str = "USD"
+    dt_start: str = ""
+    dt_end: str = ""
+    ledger_balance_decimal: Optional[Decimal] = None
+    ledger_balance_cents: Optional[int] = None
+    ledger_balance_date: str = ""
+    avail_balance_decimal: Optional[Decimal] = None
+    avail_balance_cents: Optional[int] = None
+    transactions: list[OfxTransaction] = field(default_factory=list)
+    duplicate_fitids: list[str] = field(default_factory=list)
+    missing_fitid_count: int = 0
+    invalid_date_count: int = 0
+    subcent_amount_count: int = 0
+    skipped_invalid_amount_count: int = 0
 
 
-def extract_tag(block: str, tag: str) -> str:
-    m_xml = re.search(rf"<{tag}>([\s\S]*?)</{tag}>", block, re.IGNORECASE)
+@dataclass
+class OfxDocument:
+    source: str
+    ofx_version: str
+    encoding: str
+    headers: dict[str, str]
+    accounts: list[OfxAccountStatement]
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def transactions(self) -> list[OfxTransaction]:
+        out: list[OfxTransaction] = []
+        for acct in self.accounts:
+            out.extend(acct.transactions)
+        return out
+
+
+def decode_ofx_bytes(raw: bytes) -> tuple[str, str]:
+    """Decode OFX/QFX/QBO bytes honoring BOM, XML encoding, or OFX v1 CHARSET headers."""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig"), "utf-8-sig"
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16"), "utf-16"
+
+    head = raw[:1024]
+    # Check XML declaration encoding
+    m_xml = _XML_ENCODING_RE.search(head)
+    declared_enc: Optional[str] = None
     if m_xml:
-        return m_xml.group(1).strip()
-    m_cdata = re.search(
-        rf"<{tag}>\s*(<!\[CDATA\[[\s\S]*?\]\]>)(?=\s*(?:<|$))",
-        block,
-        re.IGNORECASE,
-    )
-    if m_cdata:
-        return m_cdata.group(1).strip()
-    m_sgml = re.search(rf"<{tag}>([^<\r\n]+)", block, re.IGNORECASE)
-    return m_sgml.group(1).strip() if m_sgml else ""
+        declared_enc = m_xml.group(1).decode("ascii", errors="ignore").strip().lower()
+    else:
+        # Check OFX 1.x header lines
+        head_ascii = head.decode("latin-1")
+        charset = ""
+        encoding = ""
+        for line in head_ascii.splitlines():
+            if "<" in line:
+                break
+            m = _HEADER_KV_RE.match(line.strip())
+            if not m:
+                continue
+            k, v = m.group(1).upper(), m.group(2).strip().upper()
+            if k == "CHARSET":
+                charset = v
+            elif k == "ENCODING":
+                encoding = v
+        if encoding == "UTF-8" or charset in {"UTF-8", "UTF8"}:
+            declared_enc = "utf-8"
+        elif charset in {"1252", "CP1252", "WINDOWS-1252"}:
+            declared_enc = "cp1252"
+        elif charset in {"ISO-8859-1", "8859-1", "LATIN1", "LATIN-1"}:
+            declared_enc = "latin-1"
 
-
-def clean_ofx_text(raw: str) -> str:
-    unwrapped = CDATA_RE.sub(r"\1", raw or "")
-    decoded = html.unescape(unwrapped)
-    return re.sub(r"\s+", " ", decoded).strip()
-
-
-def format_ofx_date(raw: str) -> str:
-    m = re.match(r"^(\d{4})(\d{2})(\d{2})", (raw or "").strip())
-    if not m:
-        return (raw or "").strip()
-    return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
-
-
-def parse_ofx_amount_cents(raw: str) -> Optional[int]:
-    """Parse OFX <TRNAMT>/<BALAMT> into exact integer cents."""
-    s = re.sub(r"\s+", "", (raw or "").strip())
-    if not s:
-        return None
-    normalized = s
-    if "," in normalized and "." in normalized:
-        if normalized.rfind(",") > normalized.rfind("."):
-            normalized = normalized.replace(".", "").replace(",", ".")
+    candidates: list[str] = []
+    if declared_enc:
+        if declared_enc in {"us-ascii", "usascii", "ascii"}:
+            candidates.extend(["utf-8", "cp1252", "latin-1"])
         else:
-            normalized = normalized.replace(",", "")
-    elif "," in normalized:
-        parts = normalized.split(",")
-        normalized = f"{parts[0]}.{parts[1]}" if len(parts) == 2 else normalized.replace(",", "")
-    if not re.match(r"^[+-]?\d+(?:\.\d+)?$", normalized):
-        return None
-    val = float(normalized)
-    return int(round(val * 100))
+            candidates.append(declared_enc)
+    for enc in ("utf-8", "cp1252", "latin-1"):
+        if enc not in candidates:
+            candidates.append(enc)
+
+    for enc in candidates:
+        try:
+            return raw.decode(enc), enc
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("latin-1", errors="replace"), "latin-1"
 
 
-def build_description(name: str, memo: str, trn_type: str, check_num: str) -> str:
+def parse_ofx_date(raw: str) -> tuple[str, bool]:
+    """
+    Parse OFX DTPOSTED / DTASOF strings (e.g. '20251229120000[-5:EST]', '20260103')
+    into ('YYYY-MM-DD', True). Returns (raw.strip(), False) if malformed or invalid calendar date.
+    """
+    s = (raw or "").strip()
+    if not s or len(s) > 64:
+        return s, False
+    m = _OFX_DATE_RE.match(s)
+    if not m:
+        return s, False
+    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    try:
+        dt = datetime.date(year, month, day)
+    except ValueError:
+        return s, False
+    return dt.isoformat(), True
+
+
+def parse_ofx_amount(raw: str) -> tuple[Optional[Decimal], Optional[int]]:
+    """
+    Parse OFX <TRNAMT> / <BALAMT> / <ACCTBAL> into (Decimal, exact_integer_cents_or_None).
+
+    Handles:
+      - Leading +/- and zero-padded numbers (-00000000001500.0000 -> -150000 cents)
+      - European decimal commas (-200,00 -> -20000 cents, 1.234,56 -> 123456 cents)
+      - US thousands commas (1,234.56 -> 123456 cents)
+      - Exact integer cents when fractional precision <= 2 non-zero digits;
+        returns exact_cents=None (preserving full Decimal) when non-zero sub-cent digits exist.
+    """
+    s = (raw or "").strip()
+    if not s or len(s) > MAX_AMOUNT_LEN:
+        return None, None
+    s = s.replace("\u00a0", "").replace(" ", "")
+    if not s:
+        return None, None
+
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        parts = s.split(",")
+        if len(parts) == 2 and parts[1].isdigit():
+            s = f"{parts[0]}.{parts[1]}"
+        else:
+            s = s.replace(",", "")
+
+    if not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", s):
+        return None, None
+
+    try:
+        dec = Decimal(s)
+    except InvalidOperation:
+        return None, None
+    if not dec.is_finite():
+        return None, None
+
+    scaled = dec * Decimal(100)
+    if scaled == scaled.to_integral_value():
+        cents: Optional[int] = int(scaled)
+        if cents == 0:
+            cents = 0
+        return dec.normalize() if dec != 0 else Decimal("0.00"), cents
+    return dec, None
+
+
+def format_decimal_amount(dec: Decimal, cents: Optional[int] = None) -> str:
+    """Format Decimal/cents cleanly for CSV numeric columns (no thousands separator)."""
+    if cents is not None:
+        sign = "-" if cents < 0 else ""
+        ac = abs(cents)
+        return f"{sign}{ac // 100}.{ac % 100:02d}"
+    # Preserve full sub-cent precision without scientific notation
+    return format(dec, "f")
+
+
+def _clean_text(raw: str) -> str:
+    return " ".join(raw.split()).strip()
+
+
+def _build_description(name: str, memo: str, trn_type: str, check_num: str) -> str:
     if name and memo:
-        n_low, m_low = name.lower(), memo.lower()
-        if m_low == n_low or m_low.startswith(n_low):
+        nl, ml = name.lower(), memo.lower()
+        if ml == nl or ml.startswith(nl):
             return memo
-        if n_low.startswith(m_low):
+        if nl.startswith(ml):
             return name
-        return f"{name} — {memo}"
+        return f"{name} - {memo}"
     if name or memo:
         return name or memo
     clean_type = trn_type or "Transaction"
-    if check_num and not re.match(r"^0+$", check_num):
+    if check_num and check_num.strip("0"):
         return f"{clean_type} #{check_num}"
     return clean_type
 
 
-def neutralize_csv_formula(value: str) -> str:
-    """Prefix spreadsheet formula triggers on text cells (OWASP CSV Injection guard)."""
-    if value and FORMULA_PREFIX_RE.match(value):
-        return f"'{value}"
-    return value
+def _parse_header_preamble(text: str) -> tuple[dict[str, str], str, int]:
+    """Extract OFX v1 key:value headers (or v2 XML PI) and return index of '<OFX'."""
+    headers: dict[str, str] = {}
+    ofx_pos = text.upper().find("<OFX")
+    if ofx_pos == -1:
+        # Fallback: look for first statement section or transaction list
+        for marker in ("<STMTRS", "<CCSTMTRS", "<INVSTMTRS", "<BANKTRANLIST", "<STMTTRN"):
+            p = text.upper().find(marker)
+            if p != -1:
+                ofx_pos = p
+                break
+    if ofx_pos == -1:
+        return headers, "unknown", -1
+
+    preamble = text[:ofx_pos]
+    version = "unknown"
+    if "<?OFX" in preamble.upper() or "<?XML" in preamble.upper():
+        m_ofx_pi = re.search(r"<\?OFX\b([^?]*)\?>", preamble, re.I)
+        ofx_pi = m_ofx_pi.group(1) if m_ofx_pi else preamble
+        m_ver = re.search(r'\bVERSION=["\']([^"\']+)["\']', ofx_pi, re.I)
+        version = f"2.x ({m_ver.group(1)})" if m_ver else "2.x"
+        for k, v in re.findall(r'([A-Z0-9_]+)=["\']([^"\']+)["\']', ofx_pi, re.I):
+            headers[k.upper()] = v
+    else:
+        for line in preamble.splitlines():
+            m = _HEADER_KV_RE.match(line.strip())
+            if m:
+                headers[m.group(1).upper()] = m.group(2).strip()
+        if "VERSION" in headers:
+            version = f"1.x ({headers['VERSION']})"
+        elif "OFXHEADER" in headers:
+            version = f"1.x ({headers['OFXHEADER']})"
+
+    return headers, version, ofx_pos
 
 
-def format_cents(cents: Optional[int]) -> str:
-    if cents is None:
-        return ""
-    sign = "-" if cents < 0 else ""
-    whole, rem = divmod(abs(cents), 100)
-    return f"{sign}{whole}.{rem:02d}"
+def _iter_ofx_tokens(body: str):
+    """
+    Strictly O(N) single-pass OFX SGML/XML tokenizer using str.find().
+    Immune to quadratic backtracking on unclosed <![CDATA[, <!--, or <? sequences.
+    Yields (kind, value, self_close) where kind in {'cdata', 'text', 'open', 'close'}.
+    """
+    n = len(body)
+    pos = 0
+    while pos < n:
+        lt = body.find("<", pos)
+        if lt == -1:
+            yield ("text", body[pos:], False)
+            break
+        if lt > pos:
+            yield ("text", body[pos:lt], False)
+            pos = lt
+
+        if body.startswith("<![CDATA[", pos):
+            end = body.find("]]>", pos + 9)
+            if end == -1:
+                # Unclosed CDATA: consume once to EOF (strictly O(N), zero rescanning)
+                yield ("cdata", body[pos + 9 :], False)
+                break
+            yield ("cdata", body[pos + 9 : end], False)
+            pos = end + 3
+            continue
+
+        if body.startswith("<!--", pos):
+            end = body.find("-->", pos + 4)
+            if end == -1:
+                break
+            pos = end + 3
+            continue
+
+        if body.startswith("<?", pos):
+            end = body.find("?>", pos + 2)
+            if end == -1:
+                break
+            pos = end + 2
+            continue
+
+        gt = body.find(">", pos + 1)
+        if gt == -1:
+            yield ("text", body[pos:], False)
+            break
+
+        inner = body[pos + 1 : gt]
+        # Handle malformed nested '<' inside an unclosed tag (e.g. "<BAD<STMTTRN>")
+        nested_lt = inner.find("<")
+        if nested_lt != -1:
+            yield ("text", body[pos : pos + 1 + nested_lt], False)
+            pos = pos + 1 + nested_lt
+            continue
+
+        if inner.startswith("/"):
+            m_close = _CLOSE_TAG_NAME_RE.match(inner[1:])
+            if m_close:
+                yield ("close", m_close.group(1), False)
+            else:
+                yield ("text", body[pos : gt + 1], False)
+        else:
+            m_open = _OPEN_TAG_NAME_RE.match(inner)
+            if m_open:
+                if m_open.group(1) is not None:
+                    yield ("open", m_open.group(1), True)
+                else:
+                    yield ("open", m_open.group(3), False)
+            else:
+                yield ("text", body[pos : gt + 1], False)
+        pos = gt + 1
 
 
-def parse_ofx(content: str) -> OfxParseResult:
-    sections: List[Tuple[str, str]] = [
-        (m.group(1).upper(), m.group(2)) for m in SECTION_RE.finditer(content)
-    ]
-    if not sections:
-        fallback_tag = "CCSTMTRS" if re.search(r"<CREDITCARDMSGSRSV1>", content, re.IGNORECASE) else "STMTRS"
-        sections.append((fallback_tag, content))
+def parse_ofx_text(text: str, source: str = "<string>", encoding: str = "utf-8") -> OfxDocument:
+    """Parse OFX v1 (SGML) / OFX v2 (XML) / QFX / QBO text in strict O(N) time."""
+    headers, version, start_pos = _parse_header_preamble(text)
+    if start_pos == -1:
+        raise ValueError(f"Not a valid OFX/QFX/QBO document (missing <OFX> or transaction tags): {source}")
 
-    all_cc = all(tag == "CCSTMTRS" for tag, _ in sections)
-    stmt_type = "credit_card" if all_cc else "bank_account"
+    body = text[start_pos:]
+    accounts: list[OfxAccountStatement] = []
+    warnings: list[str] = []
 
-    primary_currency = ""
-    bank_id: Optional[str] = None
-    primary_account: Optional[str] = None
-    primary_closing: Optional[int] = None
-    account_balances: Dict[str, int] = {}
-    transactions: List[OfxTransaction] = []
+    current_acct: Optional[OfxAccountStatement] = None
+    in_acct_info = False
+    in_ledger_bal = False
+    in_avail_bal = False
+    in_trn = False
+    in_currency_sub = False
+    ignore_depth = 0
+    active_leaf: Optional[str] = None
+    leaf_parts: list[str] = []
 
-    for tag, body in sections:
-        sec_curr = extract_tag(body, "CURDEF") or extract_tag(body, "CURSYM")
-        if not primary_currency and sec_curr:
-            primary_currency = sec_curr
-        sec_bank = extract_tag(body, "BANKID") or extract_tag(body, "BROKERID")
-        if not bank_id and sec_bank:
-            bank_id = sec_bank
-        sec_acct = extract_tag(body, "ACCTID")
-        if not primary_account and sec_acct:
-            primary_account = sec_acct
+    trn_fields: dict[str, str] = {}
+    trn_currency: str = ""
+    global_txn_counter = 0
 
-        m_ledger = LEDGERBAL_RE.search(body)
-        raw_close = parse_ofx_amount_cents(extract_tag(m_ledger.group(1), "BALAMT")) if m_ledger else None
-        if primary_closing is None and raw_close is not None:
-            primary_closing = raw_close
-        if sec_acct and raw_close is not None:
-            account_balances[sec_acct] = raw_close
+    def ensure_default_account() -> OfxAccountStatement:
+        nonlocal current_acct
+        if current_acct is None:
+            is_cc = "<CREDITCARDMSGSRSV1" in body.upper()
+            current_acct = OfxAccountStatement(
+                section_type="CCSTMTRS" if is_cc else "STMTRS",
+                is_credit_card=is_cc,
+            )
+            accounts.append(current_acct)
+        return current_acct
 
-        for bm in STMTTRN_RE.finditer(body):
-            blk = bm.group(1)
-            amt = parse_ofx_amount_cents(extract_tag(blk, "TRNAMT"))
-            if amt is None:
-                continue
-            dt = format_ofx_date(extract_tag(blk, "DTPOSTED"))
-            name = clean_ofx_text(extract_tag(blk, "NAME"))
-            memo = clean_ofx_text(extract_tag(blk, "MEMO"))
-            trn_type = clean_ofx_text(extract_tag(blk, "TRNTYPE"))
-            check_num = clean_ofx_text(extract_tag(blk, "CHECKNUM"))
-            fitid = clean_ofx_text(extract_tag(blk, "FITID"))
-            desc = build_description(name, memo, trn_type, check_num)
-            row_curr = sec_curr or extract_tag(blk, "CURSYM") or primary_currency or "USD"
+    def commit_leaf() -> None:
+        nonlocal active_leaf, leaf_parts, trn_currency
+        if active_leaf is None:
+            return
+        tag = active_leaf
+        raw_val = "".join(leaf_parts)
+        active_leaf = None
+        leaf_parts = []
 
-            # OFX bank-feed sign convention: outflows are negative, inflows are positive
-            debit = abs(amt) if amt < 0 else None
-            credit = amt if amt > 0 else None
-            transactions.append(
-                OfxTransaction(
-                    date=dt,
-                    description=desc,
-                    amount_cents=amt,
-                    debit_cents=debit,
-                    credit_cents=credit,
-                    trn_type=trn_type,
-                    fitid=fitid,
-                    account=sec_acct,
-                    currency=row_curr,
-                )
+        if ignore_depth > 0:
+            return
+
+        val = _clean_text(raw_val)
+        if not val:
+            return
+
+        if in_trn:
+            if in_currency_sub:
+                if tag == "CURSYM" and not trn_currency:
+                    trn_currency = val
+            else:
+                if tag not in trn_fields:
+                    trn_fields[tag] = val
+            return
+
+        if current_acct is None:
+            return
+
+        if in_ledger_bal:
+            if tag == "BALAMT":
+                dec, cents = parse_ofx_amount(val)
+                if dec is not None:
+                    current_acct.ledger_balance_decimal = dec
+                    current_acct.ledger_balance_cents = cents
+            elif tag == "DTASOF":
+                dt, _ = parse_ofx_date(val)
+                current_acct.ledger_balance_date = dt
+            return
+
+        if in_avail_bal:
+            if tag == "BALAMT":
+                dec, cents = parse_ofx_amount(val)
+                if dec is not None:
+                    current_acct.avail_balance_decimal = dec
+                    current_acct.avail_balance_cents = cents
+            return
+
+        if in_acct_info:
+            if tag in ("BANKID", "BROKERID") and not current_acct.bank_id:
+                current_acct.bank_id = val
+            elif tag == "BRANCHID" and not current_acct.branch_id:
+                current_acct.branch_id = val
+            elif tag == "ACCTID" and not current_acct.account_id:
+                current_acct.account_id = val
+            elif tag == "ACCTTYPE" and not current_acct.account_type:
+                current_acct.account_type = val
+            return
+
+        if tag == "CURDEF":
+            current_acct.currency = val
+        elif tag == "DTSTART" and not current_acct.dt_start:
+            dt, _ = parse_ofx_date(val)
+            current_acct.dt_start = dt
+        elif tag == "DTEND" and not current_acct.dt_end:
+            dt, _ = parse_ofx_date(val)
+            current_acct.dt_end = dt
+
+    def flush_trn() -> None:
+        nonlocal in_trn, in_currency_sub, trn_fields, trn_currency, global_txn_counter
+        commit_leaf()
+        if not in_trn:
+            return
+        in_trn = False
+        in_currency_sub = False
+        fields = trn_fields
+        curr = trn_currency
+        trn_fields = {}
+        trn_currency = ""
+
+        if not fields:
+            return
+
+        acct = ensure_default_account()
+        raw_amt = fields.get("TRNAMT", "")
+        dec, cents = parse_ofx_amount(raw_amt)
+        if dec is None:
+            acct.skipped_invalid_amount_count += 1
+            warnings.append(f"Skipped <STMTTRN> with missing/unparseable TRNAMT: {raw_amt!r}")
+            return
+
+        raw_dt = fields.get("DTPOSTED") or fields.get("DTUSER") or ""
+        norm_dt, dt_ok = parse_ofx_date(raw_dt)
+        if not dt_ok:
+            acct.invalid_date_count += 1
+            warnings.append(
+                f"Account {acct.account_id or '(default)'}: invalid or missing DTPOSTED {raw_dt!r}"
             )
 
-    currency = primary_currency or extract_tag(content, "CURDEF") or extract_tag(content, "CURSYM") or "USD"
-    return OfxParseResult(
-        statement_type=stmt_type,
-        currency=currency,
-        bank_id=bank_id,
-        account_id=primary_account,
-        closing_cents=primary_closing,
-        account_balances=account_balances,
-        transactions=transactions,
-    )
+        if cents is None:
+            acct.subcent_amount_count += 1
+            warnings.append(
+                f"Account {acct.account_id or '(default)'}: sub-cent precision in TRNAMT {raw_amt!r}"
+            )
 
+        name = fields.get("NAME", "")
+        memo = fields.get("MEMO", "")
+        trn_type = fields.get("TRNTYPE", "")
+        check_num = fields.get("CHECKNUM", "")
+        ref_num = fields.get("REFNUM", "")
+        fitid = fields.get("FITID", "")
 
-def render_csv(
-    result: OfxParseResult,
-    *,
-    include_bom: bool = True,
-    sanitize_formulas: bool = True,
-) -> str:
-    buf = io.StringIO()
-    writer = csv.writer(buf, lineterminator="\r\n")
-    has_multi_account = len({t.account for t in result.transactions if t.account}) > 1
-    headers = ["Date", "Description", "Debit", "Credit", "Amount", "Type", "FITID"]
-    if has_multi_account:
-        headers.extend(["Account", "Currency"])
-    writer.writerow(headers)
+        rb_dec: Optional[Decimal] = None
+        rb_cents: Optional[int] = None
+        if "ACCTBAL" in fields:
+            rb_dec, rb_cents = parse_ofx_amount(fields["ACCTBAL"])
 
-    for t in result.transactions:
-        desc = neutralize_csv_formula(t.description) if sanitize_formulas else t.description
-        dt = neutralize_csv_formula(t.date) if sanitize_formulas else t.date
-        row = [
-            dt,
-            desc,
-            format_cents(t.debit_cents),
-            format_cents(t.credit_cents),
-            format_cents(t.amount_cents),
-            t.trn_type,
-            t.fitid,
-        ]
-        if has_multi_account:
-            row.extend([t.account, t.currency])
-        writer.writerow(row)
-
-    text = buf.getvalue()
-    return f"\ufeff{text}" if include_bom else text
-
-
-def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Convert QFX / OFX / QBO bank files to OWASP formula-safe CSV (zero dependencies)."
-    )
-    parser.add_argument("input_file", help="Path to .qfx, .ofx, or .qbo file")
-    parser.add_argument("-o", "--output", help="Output CSV path (defaults to stdout)")
-    parser.add_argument("--no-bom", action="store_true", help="Omit UTF-8 BOM prefix")
-    parser.add_argument(
-        "--raw-formulas",
-        action="store_true",
-        help="Disable OWASP CSV formula-injection neutralization on text columns",
-    )
-    parser.add_argument("--json", action="store_true", help="Print structured JSON summary instead of CSV")
-    args = parser.parse_args(argv)
-
-    raw = Path(args.input_file).read_bytes()
-    try:
-        content = raw.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        content = raw.decode("cp1252", errors="replace")
-
-    result = parse_ofx(content)
-    if args.json:
-        payload = {
-            "statement_type": result.statement_type,
-            "currency": result.currency,
-            "bank_id": result.bank_id,
-            "account_id": result.account_id,
-            "closing_cents": result.closing_cents,
-            "account_balances": result.account_balances,
-            "row_count": len(result.transactions),
-            "net_activity_cents": sum(t.amount_cents for t in result.transactions),
-            "transactions": [asdict(t) for t in result.transactions],
-        }
-        out = json.dumps(payload, indent=2) + "\n"
-    else:
-        out = render_csv(
-            result,
-            include_bom=not args.no_bom,
-            sanitize_formulas=not args.raw_formulas,
+        global_txn_counter += 1
+        acct.transactions.append(
+            OfxTransaction(
+                date=norm_dt,
+                raw_date=raw_dt,
+                date_valid=dt_ok,
+                trn_type=trn_type,
+                amount_decimal=dec,
+                amount_cents=cents,
+                fitid=fitid,
+                name=name,
+                memo=memo,
+                description=_build_description(name, memo, trn_type, check_num),
+                check_num=check_num,
+                ref_num=ref_num,
+                account_id=acct.account_id,
+                account_type=acct.account_type or ("CREDITCARD" if acct.is_credit_card else ""),
+                currency=curr or acct.currency,
+                running_balance_cents=rb_cents,
+                running_balance_decimal=rb_dec,
+                index=global_txn_counter,
+            )
         )
 
+    for kind, tok_val, self_close in _iter_ofx_tokens(body):
+        if kind == "cdata":
+            if active_leaf is not None and ignore_depth == 0:
+                # CDATA is literal text — do NOT HTML-unescape per XML spec.
+                leaf_parts.append(tok_val)
+            continue
+
+        if kind == "text":
+            if active_leaf is not None and ignore_depth == 0:
+                leaf_parts.append(html.unescape(tok_val))
+            continue
+
+        if kind == "open":
+            tag = tok_val.upper()
+
+            if tag in _IGNORE_SUBTREE_TAGS:
+                commit_leaf()
+                if not self_close:
+                    ignore_depth += 1
+                continue
+
+            if ignore_depth > 0:
+                continue
+
+            if tag in _SECTION_TAGS:
+                flush_trn()
+                in_acct_info = False
+                in_ledger_bal = False
+                in_avail_bal = False
+                in_currency_sub = False
+                current_acct = OfxAccountStatement(
+                    section_type=tag,
+                    is_credit_card=(tag == "CCSTMTRS"),
+                )
+                accounts.append(current_acct)
+                continue
+
+            if tag in _TRN_TERMINATORS and in_trn:
+                flush_trn()
+
+            if tag == "STMTTRN":
+                commit_leaf()
+                ensure_default_account()
+                in_acct_info = False
+                in_ledger_bal = False
+                in_avail_bal = False
+                if not self_close:
+                    in_trn = True
+                    in_currency_sub = False
+                    trn_fields = {}
+                    trn_currency = ""
+                continue
+
+            if tag in _ACCT_INFO_TAGS:
+                commit_leaf()
+                ensure_default_account()
+                in_ledger_bal = False
+                in_avail_bal = False
+                if not self_close:
+                    in_acct_info = True
+                continue
+
+            if tag == "LEDGERBAL":
+                commit_leaf()
+                ensure_default_account()
+                in_acct_info = False
+                in_avail_bal = False
+                if not self_close:
+                    in_ledger_bal = True
+                continue
+
+            if tag == "AVAILBAL":
+                commit_leaf()
+                ensure_default_account()
+                in_acct_info = False
+                in_ledger_bal = False
+                if not self_close:
+                    in_avail_bal = True
+                continue
+
+            if tag in _CURRENCY_SUBTREE_TAGS:
+                commit_leaf()
+                if not self_close:
+                    in_currency_sub = True
+                continue
+
+            if tag in _CONTAINER_TAGS:
+                commit_leaf()
+                continue
+
+            # Leaf tag: commit any prior unclosed SGML leaf tag first.
+            commit_leaf()
+            if not self_close:
+                active_leaf = tag
+                leaf_parts = []
+            continue
+
+        if kind == "close":
+            tag = tok_val.upper()
+
+            if tag in _IGNORE_SUBTREE_TAGS:
+                if ignore_depth > 0:
+                    ignore_depth -= 1
+                continue
+
+            if ignore_depth > 0:
+                continue
+
+            commit_leaf()
+            if tag == "STMTTRN":
+                flush_trn()
+            elif tag in _ACCT_INFO_TAGS:
+                in_acct_info = False
+            elif tag == "LEDGERBAL":
+                in_ledger_bal = False
+            elif tag == "AVAILBAL":
+                in_avail_bal = False
+            elif tag in _CURRENCY_SUBTREE_TAGS:
+                in_currency_sub = False
+            elif tag in _SECTION_TAGS:
+                flush_trn()
+                in_acct_info = False
+                in_ledger_bal = False
+                in_avail_bal = False
+                current_acct = None
+
+    flush_trn()
+
+    # Post-pass: check duplicate/missing FITIDs per account and normalize missing currencies.
+    for acct in accounts:
+        seen_fitids: set[str] = set()
+        dup_set: set[str] = set()
+        for txn in acct.transactions:
+            if not txn.currency:
+                txn.currency = acct.currency or "USD"
+            if not txn.fitid:
+                acct.missing_fitid_count += 1
+            elif txn.fitid in seen_fitids:
+                dup_set.add(txn.fitid)
+            else:
+                seen_fitids.add(txn.fitid)
+        acct.duplicate_fitids = sorted(dup_set)
+        if acct.duplicate_fitids:
+            warnings.append(
+                f"Account {acct.account_id or '(default)'}: duplicate FITID(s) detected: "
+                + ", ".join(acct.duplicate_fitids)
+            )
+        if acct.missing_fitid_count:
+            warnings.append(
+                f"Account {acct.account_id or '(default)'}: {acct.missing_fitid_count} transaction(s) missing FITID"
+            )
+
+    return OfxDocument(
+        source=source,
+        ofx_version=version,
+        encoding=encoding,
+        headers=headers,
+        accounts=accounts,
+        warnings=warnings,
+    )
+
+
+def parse_ofx_bytes(raw: bytes, source: str = "<bytes>") -> OfxDocument:
+    text, enc = decode_ofx_bytes(raw)
+    return parse_ofx_text(text, source=source, encoding=enc)
+
+
+def parse_ofx_file(path: Path) -> OfxDocument:
+    raw = path.read_bytes()
+    return parse_ofx_bytes(raw, source=str(path))
+
+
+def _format_date_for_preset(txn: OfxTransaction, preset: str) -> str:
+    if preset == "quickbooks" and txn.date_valid:
+        y, m, d = txn.date.split("-")
+        return f"{m}/{d}/{y}"
+    return txn.date
+
+
+def build_csv_rows(
+    doc: OfxDocument,
+    preset: str = "standard",
+    sanitize_formulas: bool = True,
+) -> tuple[list[str], list[list[str]]]:
+    """Convert an OfxDocument to (headers, rows) for standard, quickbooks, or xero CSV."""
+    if preset not in ("standard", "quickbooks", "xero"):
+        raise ValueError(f"Unsupported preset: {preset!r} (expected standard, quickbooks, or xero)")
+
+    def safe(text: str) -> str:
+        return neutralize_csv_formula(text) if sanitize_formulas else text
+
+    txns = doc.transactions
+    has_running_bal = any(t.running_balance_decimal is not None for t in txns)
+
+    if preset == "quickbooks":
+        headers = ["Date", "Description", "Amount"]
+        rows = [
+            [
+                safe(_format_date_for_preset(t, preset)),
+                safe(t.description),
+                format_decimal_amount(t.amount_decimal, t.amount_cents),
+            ]
+            for t in txns
+        ]
+        return headers, rows
+
+    if preset == "xero":
+        headers = ["*Date", "*Amount", "Description", "Reference"]
+        rows = [
+            [
+                safe(_format_date_for_preset(t, preset)),
+                format_decimal_amount(t.amount_decimal, t.amount_cents),
+                safe(t.description),
+                safe(t.fitid or t.ref_num or t.check_num),
+            ]
+            for t in txns
+        ]
+        return headers, rows
+
+    # Standard audit-grade CSV
+    headers = ["Date", "Type", "Description", "Amount"]
+    if has_running_bal:
+        headers.append("Balance")
+    headers.extend(["FITID", "CheckNum", "Account", "Currency"])
+
+    rows = []
+    for t in txns:
+        row = [
+            safe(_format_date_for_preset(t, preset)),
+            safe(t.trn_type),
+            safe(t.description),
+            format_decimal_amount(t.amount_decimal, t.amount_cents),
+        ]
+        if has_running_bal:
+            bal_str = (
+                format_decimal_amount(t.running_balance_decimal, t.running_balance_cents)
+                if t.running_balance_decimal is not None
+                else ""
+            )
+            row.append(bal_str)
+        row.extend(
+            [
+                safe(t.fitid),
+                safe(t.check_num),
+                safe(t.account_id),
+                safe(t.currency),
+            ]
+        )
+        rows.append(row)
+    return headers, rows
+
+
+def write_csv_from_ofx(
+    doc: OfxDocument,
+    preset: str = "standard",
+    sanitize_formulas: bool = True,
+    include_bom: bool = False,
+) -> str:
+    headers, rows = build_csv_rows(doc, preset=preset, sanitize_formulas=sanitize_formulas)
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\r\n")
+    writer.writerow(headers)
+    writer.writerows(rows)
+    out = buf.getvalue()
+    return f"\ufeff{out}" if include_bom else out
+
+
+def _format_summary_dict(doc: OfxDocument) -> dict:
+    return {
+        "source": doc.source,
+        "ofx_version": doc.ofx_version,
+        "encoding": doc.encoding,
+        "account_count": len(doc.accounts),
+        "transaction_count": len(doc.transactions),
+        "accounts": [
+            {
+                "section_type": a.section_type,
+                "is_credit_card": a.is_credit_card,
+                "bank_id": a.bank_id,
+                "account_id": a.account_id,
+                "account_type": a.account_type,
+                "currency": a.currency,
+                "dt_start": a.dt_start,
+                "dt_end": a.dt_end,
+                "transaction_count": len(a.transactions),
+                "ledger_balance": (
+                    format_decimal_amount(a.ledger_balance_decimal, a.ledger_balance_cents)
+                    if a.ledger_balance_decimal is not None
+                    else None
+                ),
+                "ledger_balance_date": a.ledger_balance_date,
+                "duplicate_fitids": a.duplicate_fitids,
+                "missing_fitid_count": a.missing_fitid_count,
+                "invalid_date_count": a.invalid_date_count,
+                "subcent_amount_count": a.subcent_amount_count,
+            }
+            for a in doc.accounts
+        ],
+        "warnings": doc.warnings,
+    }
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Convert QFX / OFX (v1 SGML & v2 XML) / QBO files to OWASP formula-safe CSV "
+            "with zero external dependencies."
+        )
+    )
+    parser.add_argument("ofx_file", type=Path, help="Path to .ofx, .qfx, or .qbo file")
+    parser.add_argument("-o", "--output", type=Path, help="Output CSV file path (default: stdout)")
+    parser.add_argument(
+        "--preset",
+        choices=("standard", "quickbooks", "xero"),
+        default="standard",
+        help="CSV column preset (default: standard)",
+    )
+    parser.add_argument(
+        "--raw-unsafe",
+        action="store_true",
+        help="Disable OWASP CSV formula-injection neutralization (testing/comparison only)",
+    )
+    parser.add_argument(
+        "--bom",
+        action="store_true",
+        help="Prepend UTF-8 BOM for Microsoft Excel compatibility on Windows",
+    )
+    parser.add_argument(
+        "--reconcile",
+        action="store_true",
+        help="Run integer-cent reconciliation check on the OFX statement (use with --opening if known)",
+    )
+    parser.add_argument(
+        "--opening",
+        help="Known opening balance for --reconcile (OFX files only carry closing <LEDGERBAL>)",
+    )
+    parser.add_argument(
+        "--json-summary",
+        action="store_true",
+        help="Print parse/audit summary as JSON to stderr (or stdout when -o is used)",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        doc = parse_ofx_file(args.ofx_file)
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    csv_text = write_csv_from_ofx(
+        doc,
+        preset=args.preset,
+        sanitize_formulas=not args.raw_unsafe,
+        include_bom=args.bom,
+    )
+
     if args.output:
-        Path(args.output).write_text(out, encoding="utf-8")
+        with args.output.open("w", encoding="utf-8", newline="") as fh:
+            fh.write(csv_text)
     else:
-        sys.stdout.write(out)
-    return 0
+        sys.stdout.write(csv_text)
+
+    exit_code = 0
+    reconcile_payload: Optional[dict] = None
+    if args.reconcile:
+        from reconcile import reconcile_ofx_document  # local stdlib sibling
+
+        rep = reconcile_ofx_document(doc, opening=args.opening)
+        reconcile_payload = asdict(rep)
+        if rep.status == "MISMATCH":
+            exit_code = 1
+        elif rep.status == "UNVERIFIABLE":
+            exit_code = 2
+        if not args.json_summary:
+            stream = sys.stderr if not args.output else sys.stdout
+            print(
+                f"Reconcile: {rep.status} | Rows: {rep.row_count} | "
+                f"Opening: {rep.opening_cents} | Closing: {rep.closing_cents} | "
+                f"Diff: {rep.statement_diff_cents}",
+                file=stream,
+            )
+            for note in rep.notes:
+                print(f"  Note: {note}", file=stream)
+
+    if args.json_summary:
+        summary = _format_summary_dict(doc)
+        if reconcile_payload is not None:
+            summary["reconciliation"] = reconcile_payload
+        stream = sys.stdout if args.output else sys.stderr
+        print(json.dumps(summary, indent=2), file=stream)
+    elif doc.warnings:
+        for w in doc.warnings:
+            print(f"Warning: {w}", file=sys.stderr)
+
+    return exit_code
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())
