@@ -163,6 +163,60 @@ class TestReconciliationFixtures(unittest.TestCase):
             self.assertEqual(r.status, "MISMATCH")
             self.assertEqual(r.statement_diff_cents, 1)
 
+    def test_same_date_multiple_valid_permutations_deterministic(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            # Case 1: duplicate $0.00 rows at the same post-deposit balance ([6, 4, 5] and [6, 5, 4] both valid)
+            p_zero_dups = td_path / "same_date_zero_dups.csv"
+            p_zero_dups.write_text(
+                "\n".join(
+                    [
+                        "Date,Description,Amount,Balance",
+                        "2026-01-01,Opening Balance,,950.00",
+                        "2026-01-10,PRIOR DEPOSIT,50.00,1000.00",
+                        "2026-01-15,FEE WAIVED A,0.00,1100.00",
+                        "2026-01-15,FEE WAIVED B,0.00,1100.00",
+                        "2026-01-15,CLIENT DEPOSIT,100.00,1100.00",
+                        "2026-01-31,Closing Balance,,1100.00",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            r_dups = reconcile_csv(p_zero_dups)
+            self.assertEqual(r_dups.status, "PASS")
+            self.assertEqual(r_dups.order_detected, "asc")
+            self.assertEqual(r_dups.statement_diff_cents, 0)
+            self.assertEqual(r_dups.running_balance_mismatches, [])
+            self.assertEqual(len(r_dups.same_date_reorders), 1)
+            self.assertEqual(r_dups.same_date_reorders[0].original_rows, [4, 5, 6])
+            self.assertEqual(r_dups.same_date_reorders[0].reordered_rows, [6, 4, 5])
+
+            # Case 2: +$50 / -$50 zero-sum cycle with $0.00 row ([5, 4, 6] and [6, 5, 4] both valid)
+            p_cycle = td_path / "same_date_zero_sum_cycle.csv"
+            p_cycle.write_text(
+                "\n".join(
+                    [
+                        "Date,Description,Amount,Balance",
+                        "2026-01-01,Opening Balance,,950.00",
+                        "2026-01-10,PRIOR DEPOSIT,50.00,1000.00",
+                        "2026-01-15,HOLD REVERSAL,-50.00,1000.00",
+                        "2026-01-15,TEMP CREDIT,50.00,1050.00",
+                        "2026-01-15,ZERO DOLLAR CHECK,0.00,1000.00",
+                        "2026-01-31,Closing Balance,,1000.00",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            r_cycle = reconcile_csv(p_cycle)
+            self.assertEqual(r_cycle.status, "PASS")
+            self.assertEqual(r_cycle.order_detected, "asc")
+            self.assertEqual(r_cycle.statement_diff_cents, 0)
+            self.assertEqual(r_cycle.running_balance_mismatches, [])
+            self.assertEqual(len(r_cycle.same_date_reorders), 1)
+            self.assertEqual(r_cycle.same_date_reorders[0].original_rows, [4, 5, 6])
+            self.assertEqual(r_cycle.same_date_reorders[0].reordered_rows, [5, 4, 6])
+
     def test_cross_year_rollback_and_invalid_leap_date_caught(self) -> None:
         r = reconcile_csv(SAMPLES / "cross_year_rollback_trap.csv")
         self.assertEqual(r.status, "MISMATCH")
